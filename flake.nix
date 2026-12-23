@@ -2,7 +2,7 @@
   description = "Nisound - A Linux soundboard";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
     rust-overlay.url = "github:oxalica/rust-overlay";
   };
 
@@ -11,6 +11,7 @@
       system = "x86_64-linux";
       overlays = [ (import rust-overlay) ];
       pkgs = import nixpkgs { inherit system overlays; };
+      mesa = pkgs.mesa;
 
       # for eframe, rodio, symphonia
       runtimeLibs = with pkgs; [
@@ -18,6 +19,7 @@
         libxkbcommon
         wayland
         vulkan-loader
+        mesa
         libGL
         libX11
         libXcursor
@@ -81,6 +83,11 @@
         postFixup = ''
           wrapProgram $out/bin/nisound \
             --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
+            --set __EGL_VENDOR_LIBRARY_FILENAMES "${mesa}/share/glvnd/egl_vendor.d/50_mesa.json" \
+            --set __GLX_VENDOR_LIBRARY_NAME mesa \
+            --set LIBGL_DRIVERS_PATH "${mesa}/lib/dri" \
+            --set LIBGL_ALWAYS_SOFTWARE true \
+            --set GALLIUM_DRIVER llvmpipe \
             --prefix PATH : "${pkgs.pipewire}/bin"
         '';
       };
