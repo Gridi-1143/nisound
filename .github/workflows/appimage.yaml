@@ -30,26 +30,47 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-appimage
-        run: cargo install cargo-appimage
+        run: cargo install cargo-appimage --version 2.4.0 --locked
 
       - name: Install appimagetool
         run: |
+          mkdir -p "$RUNNER_TEMP/appimage-bin"
           curl -L --fail --retry 3 \
-            -o appimagetool-x86_64.AppImage \
+            -o "$RUNNER_TEMP/appimagetool-x86_64.AppImage" \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x appimagetool-x86_64.AppImage
-          sudo mv appimagetool-x86_64.AppImage /usr/local/bin/appimagetool
+          cat > "$RUNNER_TEMP/appimage-bin/appimagetool" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # cargo-appimage passes the AppDir and destination as the last two arguments.
+          appdir="${@: -2:1}"
+          libdir="$appdir/usr/lib/x86_64-linux-gnu"
+          # AppRun searches the library directory without traversing subdirectories.
+          mv "$libdir"/pulseaudio/libpulsecommon-*.so "$libdir/"
+          # Use the host glibc with the host dynamic loader.
+          find "$appdir" -type f \( -name 'ld-linux*.so*' -o -name 'libc.so*' -o -name 'libm.so*' \) -delete
+          exec "$RUNNER_TEMP/appimagetool-x86_64.AppImage" "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/appimagetool-x86_64.AppImage" "$RUNNER_TEMP/appimage-bin/appimagetool"
+          echo "$RUNNER_TEMP/appimage-bin" >> "$GITHUB_PATH"
 
       - name: Build AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: cargo appimage
 
+      - name: Verify bundled PulseAudio libraries
+        run: |
+          image="$GITHUB_WORKSPACE/target/appimage/nisound.AppImage"
+          cd "$(mktemp -d)"
+          "$image" --appimage-extract >/dev/null
+          appdir="$PWD/squashfs-root"
+          libraries=$(/lib64/ld-linux-x86-64.so.2 \
+            --library-path "$appdir/usr/lib/x86_64-linux-gnu:$appdir/lib/x86_64-linux-gnu" \
+            --list "$appdir/usr/bin/nisound")
+          printf '%s\n' "$libraries" | grep -E 'libpulsecommon-[^ ]+ => ' | grep -F "$appdir/"
+
       - name: Upload Release Asset
-        uses: softprops/action-gh-release@v1
-        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-        with:
-          tag_name: ${{ github.event.release.tag_name || github.event.inputs.tag }}
-          files: '**/*.AppImage'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$RELEASE_TAG" target/appimage/nisound.AppImage --clobber
