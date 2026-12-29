@@ -9,7 +9,7 @@ use crate::sym_decoder::SymDecoder;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -22,7 +22,11 @@ pub struct PulseSink {
     pub progress_frames: Arc<AtomicU64>,
     pub volume: Arc<AtomicU32>,
     pub is_mic: bool,
-    pub sample_rate: u32,
+    format: OnceLock<PlaybackFormat>,
+}
+
+struct PlaybackFormat {
+    sample_rate: u32,
     duration_secs: Option<f64>,
 }
 
@@ -67,15 +71,17 @@ impl SeekState {
 }
 
 struct Playback {
-    data: Arc<[u8]>,
+    data: OnceLock<Arc<[u8]>>,
     extension: Option<String>,
     seek: Mutex<SeekState>,
     stop: Arc<AtomicBool>,
+    starting: AtomicBool,
 }
 
 impl Playback {
     fn decoder(&self) -> Result<SymDecoder, symphonia::core::errors::Error> {
-        SymDecoder::new(self.data.clone(), self.extension.as_deref())
+        let data = self.data.get().expect("playback file must be loaded before decoding");
+        SymDecoder::new(data.clone(), self.extension.as_deref())
     }
 
     fn prepare_seek(
@@ -95,8 +101,18 @@ impl Playback {
 }
 
 impl PulseSink {
-    pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+    fn new(stop_flag: Arc<AtomicBool>, volume: f32, is_mic: bool, enabled: bool) -> Self {
+        Self {
+            stop_flag,
+            finished_flag: Arc::default(),
+            is_enabled: Arc::new(AtomicBool::new(enabled)),
+            is_paused: Arc::default(),
+            is_looping: Arc::default(),
+            progress_frames: Arc::default(),
+            volume: Arc::new(AtomicU32::new(volume.to_bits())),
+            is_mic,
+            format: OnceLock::new(),
+        }
     }
 
     pub fn empty(&self) -> bool {
@@ -104,32 +120,43 @@ impl PulseSink {
     }
 }
 
-impl Drop for PulseSink {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 pub struct ActiveSound {
     pub play_id: Uuid,
     pub sound_id: Uuid,
     pub name: String,
-    pub sinks: Vec<PulseSink>,
+    pub sinks: [Arc<PulseSink>; 2],
     playback: Arc<Playback>,
 }
 
 impl ActiveSound {
+    fn timeline_sink(&self) -> Option<(&PulseSink, &PlaybackFormat)> {
+        self.sinks.iter().find_map(|sink| {
+            (!sink.empty()).then_some(())?;
+            Some((sink.as_ref(), sink.format.get()?))
+        })
+    }
+
+    pub fn starting(&self) -> bool {
+        self.playback.starting.load(Ordering::Acquire)
+    }
+
     pub fn duration_secs(&self) -> Option<f64> {
-        self.sinks.first()?.duration_secs
+        self.timeline_sink()?.1.duration_secs
     }
 
     pub fn timeline_position(&self) -> (f64, bool) {
-        let Some(sink) = self.sinks.first() else {
+        let Some((sink, format)) = self.timeline_sink() else {
             return (0.0, false);
         };
         let seek = self.playback.seek.lock().unwrap();
         let frame = seek.target_frame.unwrap_or_else(|| sink.progress_frames.load(Ordering::Relaxed));
-        (frame as f64 / f64::from(sink.sample_rate), !seek.closed)
+        (frame as f64 / f64::from(format.sample_rate), !seek.closed && !self.starting())
+    }
+}
+
+impl Drop for ActiveSound {
+    fn drop(&mut self) {
+        self.playback.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -175,11 +202,7 @@ impl AudioEngine {
 
     pub fn stop_all(&self) {
         if let Ok(mut active) = self.active_sounds.lock() {
-            for sound in active.drain(..) {
-                for sink in sound.sinks {
-                    sink.stop();
-                }
-            }
+            active.clear();
         }
         if let Ok(mut queue) = self.pending_queue.lock() {
             queue.clear();
@@ -242,17 +265,23 @@ impl AudioEngine {
             let Some(sound) = active.iter().find(|sound| sound.play_id == play_id) else {
                 return;
             };
-            let Some(duration) = sound.duration_secs() else {
+            if sound.starting() {
+                return;
+            }
+            let Some((_, format)) = sound.timeline_sink() else {
                 return;
             };
-            let rate = f64::from(sound.sinks[0].sample_rate);
+            let Some(duration) = format.duration_secs else {
+                return;
+            };
+            let rate = f64::from(format.sample_rate);
             let last_frame = ((duration * rate).round() as u64).saturating_sub(1);
             let frame = ((seconds.clamp(0.0, duration) * rate).round() as u64).min(last_frame);
             let mut seek = sound.playback.seek.lock().unwrap();
             if !seek.closed {
                 let mut outputs = [false; 2];
                 for sink in &sound.sinks {
-                    outputs[usize::from(sink.is_mic)] = true;
+                    outputs[usize::from(sink.is_mic)] = !sink.empty() && sink.format.get().is_some();
                 }
                 seek.queue(SeekRequest { frame, outputs });
             }
@@ -278,10 +307,6 @@ impl AudioEngine {
         allow_overlap: bool,
         queue_sounds: bool,
     ) {
-        if !path.exists() {
-            return;
-        }
-
         if !allow_overlap {
             let is_playing = !self.active_sounds.lock().unwrap().is_empty();
             if is_playing {
@@ -305,47 +330,65 @@ impl AudioEngine {
             }
         }
 
-        let play_id = Uuid::new_v4();
-        let mut sinks = Vec::new();
-        let Ok(data) = std::fs::read(path) else {
-            return;
-        };
         let playback = Arc::new(Playback {
-            data: data.into(),
+            data: OnceLock::new(),
             extension: path.extension().and_then(|ext| ext.to_str()).map(str::to_owned),
             seek: Mutex::new(SeekState::default()),
             stop: Arc::new(AtomicBool::new(false)),
+            starting: AtomicBool::new(true),
         });
+        let sinks = [
+            Arc::new(PulseSink::new(playback.stop.clone(), volume_playback, false, headphones)),
+            Arc::new(PulseSink::new(playback.stop.clone(), volume_out, true, mic)),
+        ];
 
-        if let Some(sink) = self.spawn_sink(&playback, volume_playback, default_headphone_device, false, headphones) {
-            sinks.push(sink);
-        }
+        // Publish the controls before touching the file or the audio server.
+        self.active_sounds.lock().unwrap().push(ActiveSound {
+            play_id: Uuid::new_v4(),
+            sound_id,
+            name: name.to_string(),
+            sinks: sinks.clone(),
+            playback: playback.clone(),
+        });
+        let path = path.to_path_buf();
+        let devices = [default_headphone_device.to_owned(), default_mic_sink.to_owned()];
+        let mode = self.routing_mode.lock().unwrap().clone();
+        let targets = self.direct_targets.lock().unwrap().clone();
+        let seek_errors = self.seek_errors_tx.clone();
 
-        if let Some(sink) = self.spawn_sink(&playback, volume_out, default_mic_sink, true, mic) {
-            sinks.push(sink);
-        }
-
-        if !sinks.is_empty() {
-            if let Ok(mut active) = self.active_sounds.lock() {
-                active.push(ActiveSound {
-                    play_id,
-                    sound_id,
-                    name: name.to_string(),
-                    sinks,
-                    playback,
-                });
+        std::thread::spawn(move || {
+            let loaded = if playback.stop.load(Ordering::Relaxed) {
+                false
+            } else {
+                match std::fs::read(&path) {
+                    Ok(data) => playback.data.set(data.into()).is_ok(),
+                    Err(error) => {
+                        eprintln!("[nisound] couldn't read {}: {error}", path.display());
+                        false
+                    }
+                }
+            };
+            for (sink, device) in sinks.iter().zip(&devices) {
+                let started = loaded
+                    && !playback.stop.load(Ordering::Relaxed)
+                    && Self::spawn_sink(&playback, sink, device, &mode, &targets, &seek_errors).is_some();
+                if !started {
+                    sink.finished_flag.store(true, Ordering::Relaxed);
+                }
             }
-        }
+            playback.starting.store(false, Ordering::Release);
+        });
     }
 
     fn spawn_sink(
-        &self,
         playback: &Arc<Playback>,
-        initial_volume: f32,
+        sink: &PulseSink,
         device_name: &str,
-        is_mic: bool,
-        initially_enabled: bool,
-    ) -> Option<PulseSink> {
+        mode: &crate::config::RoutingMode,
+        targets: &[String],
+        seek_errors: &Sender<String>,
+    ) -> Option<()> {
+        let is_mic = sink.is_mic;
         let decoder = match playback.decoder() {
             Ok(d) => d,
             Err(e) => {
@@ -387,16 +430,20 @@ impl AudioEngine {
         )
         .ok()?;
 
-        let mode = self.routing_mode.lock().unwrap().clone();
-        let targets = self.direct_targets.lock().unwrap().clone();
+        if playback.stop.load(Ordering::Relaxed) {
+            return None;
+        }
 
         if let Some(sink_name) = &target_sink {
             let priming_ms = 50u32;
             let priming_frames = (sample_rate * priming_ms / 1000) as usize;
             let silence = vec![0u8; priming_frames * channels as usize * 2];
             let _ = simple.write(&silence);
+            if playback.stop.load(Ordering::Relaxed) {
+                return None;
+            }
 
-            if is_mic && mode == crate::config::RoutingMode::DirectTarget {
+            if is_mic && *mode == crate::config::RoutingMode::DirectTarget {
                 move_stream_to_sink(&stream_name, "nisound_mic_sink");
                 let active_targets = crate::pipewire_routing::list_active_targets();
                 let selected: Vec<crate::pipewire_routing::PwTargetNode> = active_targets
@@ -404,31 +451,27 @@ impl AudioEngine {
                     .filter(|t| targets.contains(&t.display_name))
                     .collect();
 
+                let stop = playback.stop.clone();
                 std::thread::spawn(move || {
-                    crate::pipewire_routing::link_stream_to_targets(&selected);
+                    if !stop.load(Ordering::Relaxed) {
+                        crate::pipewire_routing::link_stream_to_targets(&selected);
+                    }
                 });
             } else {
                 move_stream_to_sink(&stream_name, sink_name);
             }
         }
 
-        let stop_flag = playback.stop.clone();
-        let finished_flag = Arc::new(AtomicBool::new(false));
-        let is_enabled = Arc::new(AtomicBool::new(initially_enabled));
-        let volume_atomic = Arc::new(AtomicU32::new(initial_volume.to_bits()));
-        let is_paused = Arc::new(AtomicBool::new(false));
-        let is_looping = Arc::new(AtomicBool::new(false));
-        let progress_frames = Arc::new(AtomicU64::new(0));
-
-        let thread_stop = stop_flag.clone();
-        let thread_finished = finished_flag.clone();
-        let thread_enabled = is_enabled.clone();
-        let thread_volume = volume_atomic.clone();
-        let thread_paused = is_paused.clone();
-        let thread_looping = is_looping.clone();
-        let thread_progress = progress_frames.clone();
+        let thread_stop = sink.stop_flag.clone();
+        let thread_finished = sink.finished_flag.clone();
+        let thread_enabled = sink.is_enabled.clone();
+        let thread_volume = sink.volume.clone();
+        let thread_paused = sink.is_paused.clone();
+        let thread_looping = sink.is_looping.clone();
+        let thread_progress = sink.progress_frames.clone();
+        let _ = sink.format.set(PlaybackFormat { sample_rate, duration_secs });
         let playback = playback.clone();
-        let seek_errors = self.seek_errors_tx.clone();
+        let seek_errors = seek_errors.clone();
 
         std::thread::spawn(move || {
             const CHUNK_FRAMES: usize = 2048;
@@ -578,28 +621,14 @@ impl AudioEngine {
             thread_finished.store(true, Ordering::Relaxed);
         });
 
-        Some(PulseSink {
-            stop_flag,
-            finished_flag,
-            is_enabled,
-            is_paused,
-            is_looping,
-            progress_frames,
-            volume: volume_atomic,
-            is_mic,
-            sample_rate,
-            duration_secs,
-        })
+        Some(())
     }
 
     pub fn stop_sound(&self, play_id: Uuid, state: &crate::config::AppState) {
         let mut trigger_queue = false;
         if let Ok(mut active) = self.active_sounds.lock() {
             if let Some(pos) = active.iter().position(|s| s.play_id == play_id) {
-                let sound = active.remove(pos);
-                for sink in sound.sinks {
-                    sink.stop();
-                }
+                active.remove(pos);
             }
             if active.is_empty() {
                 trigger_queue = true;
@@ -771,23 +800,21 @@ mod tests {
         let play_id = Uuid::new_v4();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let playback = Arc::new(Playback {
-            data: Arc::from([]),
+            data: OnceLock::new(),
             extension: None,
             seek: Mutex::new(SeekState::default()),
             stop: stop_flag.clone(),
+            starting: AtomicBool::new(false),
         });
-        let sinks = [false, true].into_iter().map(|is_mic| PulseSink {
-            stop_flag: stop_flag.clone(),
-            finished_flag: Arc::default(),
-            is_enabled: Arc::new(AtomicBool::new(true)),
-            is_paused: Arc::default(),
-            is_looping: Arc::default(),
-            progress_frames: Arc::new(AtomicU64::new(24_000)),
-            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
-            is_mic,
-            sample_rate: 24_000,
-            duration_secs: Some(10.0),
-        }).collect();
+        let sinks = [false, true].map(|is_mic| {
+            let sink = PulseSink::new(stop_flag.clone(), 1.0, is_mic, true);
+            sink.progress_frames.store(24_000, Ordering::Relaxed);
+            assert!(sink.format.set(PlaybackFormat {
+                sample_rate: 24_000,
+                duration_secs: Some(10.0),
+            }).is_ok());
+            Arc::new(sink)
+        });
         let sound = ActiveSound {
             play_id,
             sound_id: Uuid::new_v4(),

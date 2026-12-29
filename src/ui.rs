@@ -33,6 +33,13 @@ fn playback_time_label(position: f64, duration: Option<f64>) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PlaybackSeekPreview {
+    play_id: Uuid,
+    position: f64,
+    origin: f64,
+}
+
 fn playback_timeline(
     ui: &mut Ui,
     play_id: Uuid,
@@ -57,39 +64,49 @@ fn playback_timeline(
         let current = progress.clamp(0.0, duration);
 
         let preview_id = egui::Id::new("playback_seek_preview");
-        let preview = ui.data(|data| data.get_temp::<(Uuid, f64)>(preview_id))
-            .filter(|(id, _)| *id == play_id);
+        let preview = ui.data(|data| data.get_temp::<PlaybackSeekPreview>(preview_id))
+            .filter(|preview| preview.play_id == play_id);
         if !can_seek {
             if preview.is_some() {
-                ui.data_mut(|data| data.remove::<(Uuid, f64)>(preview_id));
+                ui.data_mut(|data| data.remove::<PlaybackSeekPreview>(preview_id));
             }
             ui.add(egui::ProgressBar::new((current / duration) as f32).desired_width(width));
             ui.label(playback_time_label(current, Some(duration)));
             return None;
         }
 
-        let mut position = preview.map_or(current, |(_, seconds)| seconds);
+        let mut position = preview.map_or(current, |preview| preview.position);
         let (response, changed) = ui.push_id(play_id, |ui| {
             ui.spacing_mut().slider_width = width;
             let slider = ui.add(egui::Slider::new(&mut position, 0.0..=duration)
+                .handle_shape(egui::style::HandleShape::Circle)
                 .show_value(false)
                 .trailing_fill(true)
                 .smart_aim(false));
             // egui's slider senses drags only, so also register clicks between frames.
-            let response = ui.interact(slider.rect, slider.id, egui::Sense::click_and_drag())
-                .on_hover_text("Seek");
+            let response = ui.interact(slider.rect, slider.id, egui::Sense::click_and_drag());
             (response, slider.changed())
         }).inner;
         ui.label(playback_time_label(position, Some(duration)));
 
-        if response.is_pointer_button_down_on() {
-            ui.data_mut(|data| data.insert_temp(preview_id, (play_id, position)));
+        let primary = egui::PointerButton::Primary;
+        if response.is_pointer_button_down_on() && ui.input(|input| input.pointer.button_down(primary)) {
+            let origin = preview.map_or(current, |preview| preview.origin);
+            let rect = response.rect;
+            // Match the circular handle's travel range in egui 0.27.
+            let handle_radius = rect.height() / 2.5;
+            let x = egui::lerp(rect.x_range().shrink(handle_radius), (origin / duration) as f32);
+            ui.painter().circle_filled(
+                egui::pos2(x, rect.center().y),
+                handle_radius * 0.55,
+                ui.visuals().text_color(),
+            );
+            ui.data_mut(|data| data.insert_temp(preview_id, PlaybackSeekPreview { play_id, position, origin }));
             return None;
         }
         if preview.is_some() {
-            ui.data_mut(|data| data.remove::<(Uuid, f64)>(preview_id));
+            ui.data_mut(|data| data.remove::<PlaybackSeekPreview>(preview_id));
         }
-        let primary = egui::PointerButton::Primary;
         (response.drag_stopped_by(primary)
             || response.clicked_by(primary)
             || (changed && response.interact_pointer_pos().is_none()))
@@ -100,14 +117,21 @@ fn playback_timeline(
 #[cfg(test)]
 mod playback_timeline_tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn click_and_drag_each_commit_one_seek_on_release() {
         let ctx = Context::default();
         let play_id = Uuid::new_v4();
+        let progress = Cell::new(1.0);
+        let marker = Cell::new(None);
+        let marker_color = Color32::from_rgb(234, 165, 43);
+        let mut visuals = Visuals::dark();
+        visuals.override_text_color = Some(marker_color);
+        ctx.set_visuals(visuals);
         let frame = |events| {
             let mut seek = None;
-            let _ = ctx.run(
+            let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 160.0))),
                     events,
@@ -115,10 +139,14 @@ mod playback_timeline_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        seek = playback_timeline(ui, play_id, 1.0, Some(10.0), true);
+                        seek = playback_timeline(ui, play_id, progress.get(), Some(10.0), true);
                     });
                 },
             );
+            marker.set(output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.fill == marker_color => Some(circle.center),
+                _ => None,
+            }));
             seek
         };
         let button = |pos, pressed| egui::Event::PointerButton {
@@ -130,9 +158,12 @@ mod playback_timeline_tests {
 
         let middle = egui::pos2(160.0, 16.0);
         assert_eq!(frame(vec![egui::Event::PointerMoved(middle)]), None);
+        assert_eq!(marker.get(), None);
         assert_eq!(frame(vec![button(middle, true)]), None);
+        assert!(marker.get().is_some(), "the marker appears in the press frame");
         let clicked = frame(vec![button(middle, false)]).unwrap();
         assert!((3.0..7.0).contains(&clicked));
+        assert_eq!(marker.get(), None);
         assert_eq!(frame(vec![]), None);
 
         let later = egui::pos2(270.0, 16.0);
@@ -146,10 +177,15 @@ mod playback_timeline_tests {
 
         assert_eq!(frame(vec![egui::Event::PointerMoved(middle)]), None);
         assert_eq!(frame(vec![button(middle, true)]), None);
-        assert_eq!(frame(vec![egui::Event::PointerMoved(later)]), None);
+        let origin = marker.get().unwrap();
+        progress.set(2.0);
         assert_eq!(frame(vec![]), None);
+        assert_eq!(marker.get(), Some(origin));
+        assert_eq!(frame(vec![egui::Event::PointerMoved(later)]), None);
+        assert_eq!(marker.get(), Some(origin));
         let dragged = frame(vec![button(later, false)]).unwrap();
         assert!(dragged > clicked + 2.0);
+        assert_eq!(marker.get(), None);
         assert_eq!(frame(vec![]), None);
     }
 }
@@ -1029,10 +1065,10 @@ impl SoundboardApp {
                 let active_snapshot = {
                     if let Ok(active) = self.audio.active_sounds.lock() {
                         active.iter().map(|s| {
-                            let is_paused = s.sinks.first().map(|sink| sink.is_paused.load(Ordering::Relaxed)).unwrap_or(false);
-                            let is_looping = s.sinks.first().map(|sink| sink.is_looping.load(Ordering::Relaxed)).unwrap_or(false);
+                            let is_paused = s.sinks[0].is_paused.load(Ordering::Relaxed);
+                            let is_looping = s.sinks[0].is_looping.load(Ordering::Relaxed);
                             let (progress_secs, can_seek) = s.timeline_position();
-                            (s.play_id, s.name.clone(), is_paused, is_looping, progress_secs, s.duration_secs(), can_seek)
+                            (s.play_id, s.name.clone(), is_paused, is_looping, progress_secs, s.duration_secs(), can_seek, s.starting())
                         }).collect::<Vec<_>>()
                     } else {
                         Vec::new()
@@ -1248,7 +1284,7 @@ impl SoundboardApp {
                         let mut to_loop: Option<Uuid> = None;
                         let mut to_seek = None;
 
-                        for (play_id, name, is_paused, is_looping, progress_secs, duration, can_seek) in &active_snapshot {
+                        for (play_id, name, is_paused, is_looping, progress_secs, duration, can_seek, starting) in &active_snapshot {
                             ui.group(|ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1274,7 +1310,9 @@ impl SoundboardApp {
                                     );
                                 });
 
-                                if let Some(seconds) = playback_timeline(ui, *play_id, *progress_secs, *duration, *can_seek) {
+                                if *starting {
+                                    ui.label("Starting…");
+                                } else if let Some(seconds) = playback_timeline(ui, *play_id, *progress_secs, *duration, *can_seek) {
                                     to_seek = Some((*play_id, seconds));
                                 }
                             });
@@ -2747,6 +2785,7 @@ impl SoundboardApp {
                                                         self.state.settings.allow_overlap,
                                                         self.state.settings.queue_sounds,
                                                     );
+                                                    ctx.request_repaint();
                                                 }
                                             }
                                         },
@@ -2941,6 +2980,7 @@ impl SoundboardApp {
                                                         self.state.settings.allow_overlap,
                                                         self.state.settings.queue_sounds,
                                                     );
+                                                    ctx.request_repaint();
                                                 }
                                             }
 
@@ -2970,6 +3010,7 @@ impl SoundboardApp {
                                                         self.state.settings.allow_overlap,
                                                         self.state.settings.queue_sounds,
                                                     );
+                                                    ctx.request_repaint();
                                                 }
                                             }
                                         },
@@ -3141,12 +3182,11 @@ impl eframe::App for SoundboardApp {
             }
         }
 
+        self.render_ui(ctx);
         let is_playing = self.audio.has_active_sounds();
         if is_playing || self.active_download_id.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-
-        self.render_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
