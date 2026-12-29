@@ -17,6 +17,143 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "ogg", "oga", "flac", "m4a", "m4b", "aac", "opus", "mp4", "webm", "mkv", "aiff", "aif",
 ];
 
+fn playback_time_label(position: f64, duration: Option<f64>) -> String {
+    let format_time = |seconds: f64| {
+        if duration.is_some_and(|total| total < 1.0) {
+            format!("{seconds:.2}s")
+        } else {
+            let seconds = seconds as u64;
+            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        }
+    };
+    let current = format_time(position);
+    match duration {
+        Some(total) => format!("{current} / {}", format_time(total)),
+        None => current,
+    }
+}
+
+fn playback_timeline(
+    ui: &mut Ui,
+    play_id: Uuid,
+    progress: f64,
+    duration: Option<f64>,
+    can_seek: bool,
+) -> Option<f64> {
+    ui.horizontal(|ui| {
+        let Some(duration) = duration else {
+            ui.label(playback_time_label(progress, None));
+            ui.add(egui::ProgressBar::new(0.0));
+            return None;
+        };
+
+        let full_time = playback_time_label(duration, Some(duration));
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let color = ui.visuals().text_color();
+        let label_width = ui.fonts(|fonts| {
+            fonts.layout_no_wrap(full_time, font, color).size().x
+        });
+        let width = (ui.available_width() - label_width - ui.spacing().item_spacing.x).max(24.0);
+        let current = progress.clamp(0.0, duration);
+
+        let preview_id = egui::Id::new("playback_seek_preview");
+        let preview = ui.data(|data| data.get_temp::<(Uuid, f64)>(preview_id))
+            .filter(|(id, _)| *id == play_id);
+        if !can_seek {
+            if preview.is_some() {
+                ui.data_mut(|data| data.remove::<(Uuid, f64)>(preview_id));
+            }
+            ui.add(egui::ProgressBar::new((current / duration) as f32).desired_width(width));
+            ui.label(playback_time_label(current, Some(duration)));
+            return None;
+        }
+
+        let mut position = preview.map_or(current, |(_, seconds)| seconds);
+        let (response, changed) = ui.push_id(play_id, |ui| {
+            ui.spacing_mut().slider_width = width;
+            let slider = ui.add(egui::Slider::new(&mut position, 0.0..=duration)
+                .show_value(false)
+                .trailing_fill(true)
+                .smart_aim(false));
+            // egui's slider senses drags only, so also register clicks between frames.
+            let response = ui.interact(slider.rect, slider.id, egui::Sense::click_and_drag())
+                .on_hover_text("Seek");
+            (response, slider.changed())
+        }).inner;
+        ui.label(playback_time_label(position, Some(duration)));
+
+        if response.is_pointer_button_down_on() {
+            ui.data_mut(|data| data.insert_temp(preview_id, (play_id, position)));
+            return None;
+        }
+        if preview.is_some() {
+            ui.data_mut(|data| data.remove::<(Uuid, f64)>(preview_id));
+        }
+        let primary = egui::PointerButton::Primary;
+        (response.drag_stopped_by(primary)
+            || response.clicked_by(primary)
+            || (changed && response.interact_pointer_pos().is_none()))
+            .then_some(position)
+    }).inner
+}
+
+#[cfg(test)]
+mod playback_timeline_tests {
+    use super::*;
+
+    #[test]
+    fn click_and_drag_each_commit_one_seek_on_release() {
+        let ctx = Context::default();
+        let play_id = Uuid::new_v4();
+        let frame = |events| {
+            let mut seek = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 160.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        seek = playback_timeline(ui, play_id, 1.0, Some(10.0), true);
+                    });
+                },
+            );
+            seek
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let middle = egui::pos2(160.0, 16.0);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(middle)]), None);
+        assert_eq!(frame(vec![button(middle, true)]), None);
+        let clicked = frame(vec![button(middle, false)]).unwrap();
+        assert!((3.0..7.0).contains(&clicked));
+        assert_eq!(frame(vec![]), None);
+
+        let later = egui::pos2(270.0, 16.0);
+        let quick_click = frame(vec![
+            egui::Event::PointerMoved(later),
+            button(later, true),
+            button(later, false),
+        ]).unwrap();
+        assert!(quick_click > clicked + 2.0);
+        assert_eq!(frame(vec![]), None);
+
+        assert_eq!(frame(vec![egui::Event::PointerMoved(middle)]), None);
+        assert_eq!(frame(vec![button(middle, true)]), None);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(later)]), None);
+        assert_eq!(frame(vec![]), None);
+        let dragged = frame(vec![button(later, false)]).unwrap();
+        assert!(dragged > clicked + 2.0);
+        assert_eq!(frame(vec![]), None);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SortOrder {
     TimeAsc,
@@ -611,6 +748,9 @@ impl SoundboardApp {
         }
 
         self.audio.clean_dead_sinks(&self.state);
+        if self.error_message.is_none() {
+            self.error_message = self.audio.take_seek_error();
+        }
 
         let btn_normal = self.color_from_key("Button Normal", [48, 52, 70]);
 
@@ -886,17 +1026,14 @@ impl SoundboardApp {
             .default_width(530.0)
             .width_range(100.0..=870.0)
             .show(ctx, |ui| {
-                let active_snapshot: Vec<(Uuid, String, bool, bool, f32, Option<u64>)> = {
+                let active_snapshot = {
                     if let Ok(active) = self.audio.active_sounds.lock() {
                         active.iter().map(|s| {
                             let is_paused = s.sinks.first().map(|sink| sink.is_paused.load(Ordering::Relaxed)).unwrap_or(false);
                             let is_looping = s.sinks.first().map(|sink| sink.is_looping.load(Ordering::Relaxed)).unwrap_or(false);
-                            let progress_secs = s.sinks.first().map(|sink| {
-                                let frames = sink.progress_frames.load(Ordering::Relaxed);
-                                (frames as f64 / sink.sample_rate as f64) as f32
-                            }).unwrap_or(0.0);
-                            (s.play_id, s.name.clone(), is_paused, is_looping, progress_secs, s.duration_secs)
-                        }).collect()
+                            let (progress_secs, can_seek) = s.timeline_position();
+                            (s.play_id, s.name.clone(), is_paused, is_looping, progress_secs, s.duration_secs(), can_seek)
+                        }).collect::<Vec<_>>()
                     } else {
                         Vec::new()
                     }
@@ -1109,8 +1246,9 @@ impl SoundboardApp {
                         let mut to_stop: Option<Uuid> = None;
                         let mut to_pause: Option<Uuid> = None;
                         let mut to_loop: Option<Uuid> = None;
+                        let mut to_seek = None;
 
-                        for (play_id, name, is_paused, is_looping, progress_secs, duration) in &active_snapshot {
+                        for (play_id, name, is_paused, is_looping, progress_secs, duration, can_seek) in &active_snapshot {
                             ui.group(|ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1136,19 +1274,9 @@ impl SoundboardApp {
                                     );
                                 });
 
-                                ui.horizontal(|ui| {
-                                    let current_mins = (*progress_secs as u32) / 60;
-                                    let current_secs = (*progress_secs as u32) % 60;
-                                    
-                                    if let Some(total_secs) = duration {
-                                        ui.label(format!("{:02}:{:02} / {:02}:{:02}", current_mins, current_secs, total_secs / 60, total_secs % 60));
-                                        let ratio = (*progress_secs / (*total_secs as f32)).clamp(0.0, 1.0);
-                                        ui.add(egui::ProgressBar::new(ratio));
-                                    } else {
-                                        ui.label(format!("{:02}:{:02}", current_mins, current_secs));
-                                        ui.add(egui::ProgressBar::new(0.0));
-                                    }
-                                });
+                                if let Some(seconds) = playback_timeline(ui, *play_id, *progress_secs, *duration, *can_seek) {
+                                    to_seek = Some((*play_id, seconds));
+                                }
                             });
                             ui.add_space(2.0);
                         }
@@ -1289,6 +1417,9 @@ impl SoundboardApp {
                         }
                         if let Some(pid) = to_loop {
                             self.audio.toggle_loop(pid);
+                        }
+                        if let Some((pid, seconds)) = to_seek {
+                            self.audio.seek(pid, seconds);
                         }
                     }
                 });
@@ -2613,7 +2744,6 @@ impl SoundboardApp {
                                                         sound.mic_enabled,
                                                         &self.state.settings.default_output,
                                                         &self.state.settings.mic_sink,
-                                                        sound.duration_secs,
                                                         self.state.settings.allow_overlap,
                                                         self.state.settings.queue_sounds,
                                                     );
@@ -2808,7 +2938,6 @@ impl SoundboardApp {
                                                         true,
                                                         &self.state.settings.default_output,
                                                         &self.state.settings.mic_sink,
-                                                        sound.duration_secs,
                                                         self.state.settings.allow_overlap,
                                                         self.state.settings.queue_sounds,
                                                     );
@@ -2838,7 +2967,6 @@ impl SoundboardApp {
                                                         false,
                                                         &self.state.settings.default_output,
                                                         &self.state.settings.mic_sink,
-                                                        sound.duration_secs,
                                                         self.state.settings.allow_overlap,
                                                         self.state.settings.queue_sounds,
                                                     );
@@ -3007,7 +3135,6 @@ impl eframe::App for SoundboardApp {
                     sound.mic_enabled,
                     &self.state.settings.default_output,
                     &self.state.settings.mic_sink,
-                    sound.duration_secs,
                     self.state.settings.allow_overlap,
                     self.state.settings.queue_sounds,
                 );
