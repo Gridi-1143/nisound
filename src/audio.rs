@@ -175,10 +175,14 @@ pub struct QueueItem {
 pub struct AudioEngine {
     pub active_sounds: Arc<Mutex<Vec<ActiveSound>>>,
     pub pending_queue: Arc<Mutex<Vec<QueueItem>>>,
-    pub routing_mode: Arc<Mutex<crate::config::RoutingMode>>,
-    pub direct_targets: Arc<Mutex<Vec<String>>>,
+    routing: Arc<Mutex<Routing>>,
     seek_errors_tx: Sender<String>,
     seek_errors_rx: Receiver<String>,
+}
+
+struct Routing {
+    mode: crate::config::RoutingMode,
+    direct_targets: Vec<String>,
 }
 
 pub const DEFAULT_DEVICE: &str = "Default";
@@ -189,11 +193,25 @@ impl AudioEngine {
         Self {
             active_sounds: Arc::new(Mutex::new(Vec::new())),
             pending_queue: Arc::new(Mutex::new(Vec::new())),
-            routing_mode: Arc::new(Mutex::new(routing_mode)),
-            direct_targets: Arc::new(Mutex::new(direct_targets)),
+            routing: Arc::new(Mutex::new(Routing { mode: routing_mode, direct_targets })),
             seek_errors_tx,
             seek_errors_rx,
         }
+    }
+
+    pub fn update_routing(&self, mode: crate::config::RoutingMode, direct_targets: Vec<String>) {
+        use crate::config::RoutingMode::DirectTarget;
+
+        let mut routing = self.routing.lock().unwrap();
+        if routing.mode == DirectTarget {
+            for target in &routing.direct_targets {
+                if mode != DirectTarget || !direct_targets.contains(target) {
+                    crate::pipewire_routing::unlink_target(target);
+                }
+            }
+        }
+        routing.mode = mode;
+        routing.direct_targets = direct_targets;
     }
 
     pub fn has_active_sounds(&self) -> bool {
@@ -201,11 +219,16 @@ impl AudioEngine {
     }
 
     pub fn stop_all(&self) {
-        self.stop_playing();
+        self.clear_active_sounds();
         self.clear_queue();
     }
 
-    pub fn stop_playing(&self) {
+    pub fn stop_playing(&self, state: &crate::config::AppState) {
+        self.clear_active_sounds();
+        self.play_next_in_queue(state);
+    }
+
+    fn clear_active_sounds(&self) {
         if let Ok(mut active) = self.active_sounds.lock() {
             active.clear();
         }
@@ -360,11 +383,11 @@ impl AudioEngine {
         });
         let path = path.to_path_buf();
         let devices = [default_headphone_device.to_owned(), default_mic_sink.to_owned()];
-        let mode = self.routing_mode.lock().unwrap().clone();
-        let targets = self.direct_targets.lock().unwrap().clone();
+        let routing = self.routing.clone();
         let seek_errors = self.seek_errors_tx.clone();
 
         std::thread::spawn(move || {
+            let mode = routing.lock().unwrap().mode.clone();
             let loaded = if playback.stop.load(Ordering::Relaxed) {
                 false
             } else {
@@ -379,7 +402,7 @@ impl AudioEngine {
             for (sink, device) in sinks.iter().zip(&devices) {
                 let started = loaded
                     && !playback.stop.load(Ordering::Relaxed)
-                    && Self::spawn_sink(&playback, sink, device, &mode, &targets, &seek_errors).is_some();
+                    && Self::spawn_sink(&playback, sink, device, &mode, &routing, &seek_errors).is_some();
                 if !started {
                     sink.finished_flag.store(true, Ordering::Relaxed);
                 }
@@ -393,7 +416,7 @@ impl AudioEngine {
         sink: &PulseSink,
         device_name: &str,
         mode: &crate::config::RoutingMode,
-        targets: &[String],
+        routing: &Mutex<Routing>,
         seek_errors: &Sender<String>,
     ) -> Option<()> {
         let is_mic = sink.is_mic;
@@ -418,10 +441,12 @@ impl AudioEngine {
             return None;
         }
 
-        let target_sink: Option<String> = if device_name.is_empty() || device_name == DEFAULT_DEVICE {
-            None
+        let system_default = device_name.is_empty() || device_name == DEFAULT_DEVICE;
+        let direct = is_mic && *mode == crate::config::RoutingMode::DirectTarget;
+        let target_sink = if direct || (is_mic && system_default) {
+            Some(crate::pulse_devices::MIC_SINK_NAME)
         } else {
-            Some(device_name.to_string())
+            (!system_default).then_some(device_name)
         };
 
         let stream_name = format!("nisound-{}", Uuid::new_v4());
@@ -430,7 +455,7 @@ impl AudioEngine {
             None,
             "Nisound",
             Direction::Playback,
-            target_sink.as_deref(),
+            target_sink,
             &stream_name,
             &spec,
             None,
@@ -442,7 +467,7 @@ impl AudioEngine {
             return None;
         }
 
-        if let Some(sink_name) = &target_sink {
+        if let Some(sink_name) = target_sink {
             let priming_ms = 50u32;
             let priming_frames = (sample_rate * priming_ms / 1000) as usize;
             let silence = vec![0u8; priming_frames * channels as usize * 2];
@@ -451,20 +476,16 @@ impl AudioEngine {
                 return None;
             }
 
-            if is_mic && *mode == crate::config::RoutingMode::DirectTarget {
-                move_stream_to_sink(&stream_name, "nisound_mic_sink");
+            if direct {
                 let active_targets = crate::pipewire_routing::list_active_targets();
-                let selected: Vec<crate::pipewire_routing::PwTargetNode> = active_targets
-                    .into_iter()
-                    .filter(|t| targets.contains(&t.display_name))
-                    .collect();
-
-                let stop = playback.stop.clone();
-                std::thread::spawn(move || {
-                    if !stop.load(Ordering::Relaxed) {
-                        crate::pipewire_routing::link_stream_to_targets(&selected);
-                    }
-                });
+                // Serialize link creation with mode changes and unlinking.
+                let routing = routing.lock().unwrap();
+                if routing.mode == crate::config::RoutingMode::DirectTarget && !playback.stop.load(Ordering::Relaxed) {
+                    let selected: Vec<_> = active_targets.into_iter()
+                        .filter(|target| routing.direct_targets.contains(&target.display_name))
+                        .collect();
+                    crate::pipewire_routing::link_stream_to_targets(&selected);
+                }
             } else {
                 move_stream_to_sink(&stream_name, sink_name);
             }

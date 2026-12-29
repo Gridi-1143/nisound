@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -10,6 +11,17 @@ use uuid::Uuid;
 fn default_true() -> bool { true }
 fn default_global_volume() -> f32 { 1.0 }
 fn default_routing_mode() -> RoutingMode { RoutingMode::DirectTarget }
+
+pub const RIGHT_PANEL_WIDTH_RANGE: RangeInclusive<u16> = 100..=1200;
+pub const DEFAULT_RIGHT_PANEL_WIDTH: u16 = 530;
+
+pub fn default_right_panel_width() -> u16 {
+    clamp_right_panel_width(DEFAULT_RIGHT_PANEL_WIDTH)
+}
+
+fn clamp_right_panel_width(width: u16) -> u16 {
+    width.clamp(*RIGHT_PANEL_WIDTH_RANGE.start(), *RIGHT_PANEL_WIDTH_RANGE.end())
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum RoutingMode {
@@ -86,6 +98,8 @@ pub struct AppSettings {
     pub routing_mode: RoutingMode,
     #[serde(default)]
     pub direct_targets: Vec<String>,
+    #[serde(default)]
+    pub keep_virtual_mic_in_direct_target: bool,
 
     pub stop_all_hotkey: Option<String>,
     #[serde(default)]
@@ -96,9 +110,21 @@ pub struct AppSettings {
     pub overlap_hotkey: Option<String>,
 
     pub colors: HashMap<String, [u8; 3]>,
+    #[serde(default = "default_right_panel_width")]
+    pub right_panel_width: u16,
 
     #[serde(default)]
     pub download: DownloadSettings,
+}
+
+impl AppSettings {
+    pub fn right_panel_width(&self) -> u16 {
+        clamp_right_panel_width(self.right_panel_width)
+    }
+
+    pub fn exposes_virtual_mic(&self) -> bool {
+        self.routing_mode == RoutingMode::VirtualMic || self.keep_virtual_mic_in_direct_target
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -166,11 +192,13 @@ impl AppState {
                 global_volume_out: 1.0,
                 routing_mode: RoutingMode::DirectTarget,
                 direct_targets: Vec::new(),
+                keep_virtual_mic_in_direct_target: false,
                 stop_all_hotkey: None,
                 clear_queue_hotkey: None,
                 stop_playing_hotkey: None,
                 overlap_hotkey: None,
                 colors: Self::default_colors(),
+                right_panel_width: default_right_panel_width(),
                 download: DownloadSettings::default(),
             },
         }
@@ -268,6 +296,45 @@ pub fn hex_to_rgb(hex: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_panel_width_keeps_the_startup_default_for_existing_configs() {
+        let defaults = AppState::new_empty().settings;
+        let mut old_config = toml::Value::try_from(defaults).unwrap();
+        old_config.as_table_mut().unwrap().remove("right_panel_width");
+        let mut settings: AppSettings = old_config.try_into().unwrap();
+        assert_eq!(settings.right_panel_width(), default_right_panel_width());
+
+        let min = *RIGHT_PANEL_WIDTH_RANGE.start();
+        let max = *RIGHT_PANEL_WIDTH_RANGE.end();
+        let custom_width = min + (max - min) / 2;
+        settings.right_panel_width = custom_width;
+        let saved: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved.right_panel_width(), custom_width);
+        settings.right_panel_width = 0;
+        assert_eq!(settings.right_panel_width(), min);
+        settings.right_panel_width = u16::MAX;
+        assert_eq!(settings.right_panel_width(), max);
+    }
+
+    #[test]
+    fn virtual_mic_is_optional_in_direct_target_and_automatic_in_virtual_mode() {
+        let defaults = AppState::new_empty().settings;
+        assert!(!defaults.exposes_virtual_mic());
+
+        let mut old_config = toml::Value::try_from(defaults).unwrap();
+        old_config.as_table_mut().unwrap().remove("keep_virtual_mic_in_direct_target");
+        let mut settings: AppSettings = old_config.try_into().unwrap();
+        assert!(!settings.keep_virtual_mic_in_direct_target);
+        assert!(!settings.exposes_virtual_mic());
+
+        settings.routing_mode = RoutingMode::VirtualMic;
+        assert!(settings.exposes_virtual_mic());
+        settings.routing_mode = RoutingMode::DirectTarget;
+        settings.keep_virtual_mic_in_direct_target = true;
+        let saved: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert!(saved.exposes_virtual_mic());
+    }
 
     #[test]
     fn existing_settings_keep_stop_all_and_default_new_hotkeys_to_unassigned() {

@@ -1,5 +1,8 @@
 use crate::audio::{AudioEngine, QueueItem};
-use crate::config::{hex_to_rgb, rgb_to_hex, AppSettings, AppState, Folder, SoundEntry};
+use crate::config::{
+    default_right_panel_width, hex_to_rgb, rgb_to_hex, AppSettings, AppState, Folder, RoutingMode,
+    SoundEntry, RIGHT_PANEL_WIDTH_RANGE,
+};
 use crate::pulse_devices::{self, AudioDevice, DeviceKind};
 use egui::{epaint::Shadow, Color32, Context, Stroke, Ui, Visuals};
 use std::collections::{BTreeMap, HashSet};
@@ -47,7 +50,7 @@ fn playback_timeline(
     duration: Option<f64>,
     can_seek: bool,
 ) -> Option<f64> {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let Some(duration) = duration else {
             ui.label(playback_time_label(progress, None));
             ui.add(egui::ProgressBar::new(0.0));
@@ -446,7 +449,7 @@ pub struct SoundboardApp {
     sort_order: SortOrder,
     output_devices: Vec<AudioDevice>,
     input_devices: Vec<AudioDevice>,
-    mic_channel_exists: bool,
+    mic_source_exists: bool,
     mic_loopback_active: bool,
     pending_import: Option<ImportRequest>,
     active_sound_popup: Option<Uuid>,
@@ -469,15 +472,20 @@ pub struct SoundboardApp {
 
 impl SoundboardApp {
     pub fn new(state: AppState) -> Self {
-        pulse_devices::ensure_mic_channel();
+        pulse_devices::ensure_mic_channel(state.settings.exposes_virtual_mic());
 
         let (output_devices, input_devices) = pulse_devices::list_devices();
 
-        if state.settings.mic_loopback_enabled {
+        if state.settings.routing_mode == RoutingMode::VirtualMic && state.settings.mic_loopback_enabled {
             pulse_devices::set_mic_loopback(true, &state.settings.mic_loopback_source);
         }
 
-        let (mic_channel_exists, mic_loopback_active) = pulse_devices::mic_channel_status();
+        let (mic_source_exists, mut mic_loopback_active) = pulse_devices::mic_channel_status();
+        if state.settings.routing_mode == RoutingMode::DirectTarget && mic_loopback_active
+            && pulse_devices::set_mic_loopback(false, &state.settings.mic_loopback_source)
+        {
+            mic_loopback_active = false;
+        }
 
         let audio = AudioEngine::init(
             state.settings.routing_mode.clone(),
@@ -510,7 +518,7 @@ impl SoundboardApp {
             audio,
             output_devices,
             input_devices,
-            mic_channel_exists,
+            mic_source_exists,
             mic_loopback_active,
             hotkey_rx: None,
             search_query: String::new(),
@@ -766,8 +774,48 @@ impl SoundboardApp {
 
     fn refresh_mic_channel_status(&mut self) {
         let (exists, loopback) = pulse_devices::mic_channel_status();
-        self.mic_channel_exists = exists;
+        self.mic_source_exists = exists;
         self.mic_loopback_active = loopback;
+    }
+
+    fn sync_mic_channel(&mut self) {
+        pulse_devices::ensure_mic_channel(self.state.settings.exposes_virtual_mic());
+        self.refresh_devices();
+        self.refresh_mic_channel_status();
+    }
+
+    fn virtual_mic_output_setting(&mut self, ui: &mut Ui) {
+        let mic_sink = &mut self.state.settings.mic_sink;
+        let automatic = mic_sink.is_empty()
+            || mic_sink == crate::audio::DEFAULT_DEVICE
+            || mic_sink == pulse_devices::MIC_SINK_NAME;
+        let current = if automatic {
+            "Nisound (automatic)"
+        } else {
+            Self::device_label(&self.output_devices, mic_sink)
+        }.to_owned();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Soundboard output");
+            egui::ComboBox::from_id_source("virtual_mic_output")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(automatic, "Nisound (automatic)").clicked() && !automatic {
+                        *mic_sink = crate::audio::DEFAULT_DEVICE.to_owned();
+                        changed = true;
+                    }
+                    for device in &self.output_devices {
+                        if device.name != pulse_devices::MIC_SINK_NAME {
+                            changed |= ui.selectable_value(mic_sink, device.name.clone(), &device.description).changed();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("For an external virtual sink, select its corresponding input in the receiving app.");
+        });
+        if changed {
+            self.state.save();
+        }
     }
 
     fn device_label<'a>(devices: &'a [AudioDevice], name: &'a str) -> &'a str {
@@ -1041,7 +1089,7 @@ impl SoundboardApp {
         match action {
             ProgramHotkey::StopAll => self.audio.stop_all(),
             ProgramHotkey::ClearQueue => self.clear_queue(),
-            ProgramHotkey::StopPlaying => self.audio.stop_playing(),
+            ProgramHotkey::StopPlaying => self.audio.stop_playing(&self.state),
             ProgramHotkey::Overlap => self.toggle_overlap(),
         }
     }
@@ -1128,56 +1176,30 @@ impl SoundboardApp {
                     self.refresh_mic_channel_status();
                 }
 
-                ui.label("To others (mic):");
-                let mut mic_changed = false;
-                let mic_label = Self::device_label(&self.output_devices, &self.state.settings.mic_sink).to_string();
-                egui::ComboBox::from_id_source("def_mic")
-                    .selected_text(mic_label)
-                    .show_ui(ui, |ui| {
-                        mic_changed |= ui
-                            .selectable_value(
-                                &mut self.state.settings.mic_sink,
-                                crate::audio::DEFAULT_DEVICE.to_string(),
-                                "Default",
-                            )
-                            .changed();
-                        for dev in self.output_devices.iter() {
-                            mic_changed |= ui
-                                .selectable_value(
-                                    &mut self.state.settings.mic_sink,
-                                    dev.name.clone(),
-                                    &dev.description,
-                                )
-                                .changed();
-                        }
-                    });
-                if mic_changed {
-                    self.state.save();
-                }
-
                 ui.separator();
                 ui.label("Mode:");
                 
-                let mut routing_changed = false;
+                let mut mode_changed = false;
                 egui::ComboBox::from_id_source("routing_mode")
                     .selected_text(match self.state.settings.routing_mode {
-                        crate::config::RoutingMode::VirtualMic => "Virtual Mic",
-                        crate::config::RoutingMode::DirectTarget => "Direct Target",
+                        RoutingMode::VirtualMic => "Virtual Mic",
+                        RoutingMode::DirectTarget => "Direct Target",
                     })
                     .show_ui(ui, |ui| {
-                        routing_changed |= ui.selectable_value(
+                        mode_changed |= ui.selectable_value(
                             &mut self.state.settings.routing_mode,
-                            crate::config::RoutingMode::VirtualMic,
+                            RoutingMode::VirtualMic,
                             "Virtual Mic"
                         ).changed();
-                        routing_changed |= ui.selectable_value(
+                        mode_changed |= ui.selectable_value(
                             &mut self.state.settings.routing_mode,
-                            crate::config::RoutingMode::DirectTarget,
+                            RoutingMode::DirectTarget,
                             "Direct Target"
                         ).changed();
                     });
 
-                if self.state.settings.routing_mode == crate::config::RoutingMode::DirectTarget {
+                let mut targets_changed = false;
+                if self.state.settings.routing_mode == RoutingMode::DirectTarget {
                     ui.menu_button("Select Target Apps", |ui| {
                         let active_targets = crate::pipewire_routing::list_active_targets();
                         for target in active_targets {
@@ -1187,37 +1209,31 @@ impl SoundboardApp {
                                     self.state.settings.direct_targets.push(target.display_name.clone());
                                 } else {
                                     self.state.settings.direct_targets.retain(|t| t != &target.display_name);
-                                    crate::pipewire_routing::unlink_target(&target.display_name);
                                 }
-                                routing_changed = true;
+                                targets_changed = true;
                             }
                         }
                     });
                 }
 
-                if routing_changed {
-                    if self.state.settings.routing_mode == crate::config::RoutingMode::DirectTarget {
-                        if self.mic_loopback_active {
-                            self.mic_loopback_active = false;
+                if mode_changed || targets_changed {
+                    self.audio.update_routing(
+                        self.state.settings.routing_mode.clone(),
+                        self.state.settings.direct_targets.clone(),
+                    );
+                    if mode_changed {
+                        if self.state.settings.routing_mode == RoutingMode::DirectTarget {
                             self.state.settings.mic_loopback_enabled = false;
-                            pulse_devices::set_mic_loopback(false, &self.state.settings.mic_loopback_source);
+                            if self.mic_loopback_active {
+                                pulse_devices::set_mic_loopback(false, &self.state.settings.mic_loopback_source);
+                            }
                         }
-                    } else {
-                        for target_name in &self.state.settings.direct_targets {
-                            crate::pipewire_routing::unlink_target(target_name);
-                        }
-                    }
-
-                    if let Ok(mut mode) = self.audio.routing_mode.lock() {
-                        *mode = self.state.settings.routing_mode.clone();
-                    }
-                    if let Ok(mut targets) = self.audio.direct_targets.lock() {
-                        *targets = self.state.settings.direct_targets.clone();
+                        self.sync_mic_channel();
                     }
                     self.state.save();
                 }
 
-                if self.state.settings.routing_mode == crate::config::RoutingMode::VirtualMic {
+                if self.state.settings.routing_mode == RoutingMode::VirtualMic {
                     ui.separator();
                     ui.label("Mix voice in:");
                     let loopback_label = Self::device_label(
@@ -1335,10 +1351,13 @@ impl SoundboardApp {
         });
 
         // ── RIGHT PANEL: Categories + Playback ──────────────────────────────
-        egui::SidePanel::right("folders")
+        let panel_frame = egui::Frame::side_top_panel(&ctx.style());
+        let min_content_width = (f32::from(*RIGHT_PANEL_WIDTH_RANGE.start()) - panel_frame.inner_margin.sum().x).max(0.0);
+        let right_panel = egui::SidePanel::right("folders")
+            .frame(panel_frame)
             .resizable(true)
-            .default_width(530.0)
-            .width_range(100.0..=870.0)
+            .default_width(f32::from(self.state.settings.right_panel_width()))
+            .width_range(min_content_width..=f32::from(*RIGHT_PANEL_WIDTH_RANGE.end()))
             .show(ctx, |ui| {
                 let active_snapshot = {
                     if let Ok(active) = self.audio.active_sounds.lock() {
@@ -1476,7 +1495,7 @@ impl SoundboardApp {
                 egui::ScrollArea::vertical().id_source("playback_scroll").show(ui, |ui| {
                     ui.add_space(2.0);
                     
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let overlap_text = if self.state.settings.allow_overlap {
                             "🎵 Overlap: ON"
                         } else {
@@ -1501,7 +1520,7 @@ impl SoundboardApp {
                     
                     ui.separator();
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.heading("Playback");
                         
                         if ui.add(egui::Button::new("⏹ Stop").fill(btn_normal)).clicked() {
@@ -1524,7 +1543,7 @@ impl SoundboardApp {
                         for (play_id, name, is_paused, is_looping, progress_secs, duration, can_seek, starting) in &active_snapshot {
                             ui.group(|ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.add_sized([22.0, 22.0], egui::Button::new("X").fill(btn_normal)).clicked() {
                                         to_stop = Some(*play_id);
                                     }
@@ -1558,7 +1577,7 @@ impl SoundboardApp {
 
                         if !queued_snapshot.is_empty() {
                             ui.separator();
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(format!("Queue ({})", queued_snapshot.len())).strong());
                                 
                                 if ui.small_button("Clear").on_hover_text("Clear entire queue").clicked() {
@@ -1696,6 +1715,7 @@ impl SoundboardApp {
                     }
                 });
             });
+        let current_right_panel_width = right_panel.response.rect.width().round() as u16;
 
         // ── CENTRAL PANEL: Sound Grid ────────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -2122,18 +2142,21 @@ impl SoundboardApp {
                             }
 
                             ui.separator();
-                            ui.heading("Mic channel — what others hear");
-                            ui.label(
-                                "Nisound keeps its own virtual sink+microphone running \
-                                 automatically while the app is open, so soundboard sounds can \
-                                 reach Discord/Zoom/OBS. Pick \"Nisound_Mic\" as your microphone \
-                                 there once."
-                            );
+                            ui.heading("Virtual microphone");
+                            if ui.checkbox(
+                                &mut self.state.settings.keep_virtual_mic_in_direct_target,
+                                "Keep Nisound_Mic available in Direct Target",
+                            ).changed() {
+                                self.state.save();
+                                want_refresh_mic_status = true;
+                            }
 
-                            let status_text = if self.mic_channel_exists {
-                                "✔ Nisound_Mic is active"
+                            let status_text = if self.mic_source_exists {
+                                "Nisound_Mic is available"
+                            } else if self.state.settings.exposes_virtual_mic() {
+                                "Nisound_Mic is unavailable"
                             } else {
-                                "✘ Not active (will be created automatically)"
+                                "Nisound_Mic is off in Direct Target"
                             };
                             ui.horizontal(|ui| {
                                 ui.label(status_text);
@@ -2141,9 +2164,28 @@ impl SoundboardApp {
                                     want_refresh_mic_status = true;
                                 }
                             });
+
+                            if self.state.settings.routing_mode == RoutingMode::VirtualMic {
+                                ui.label("Select Nisound_Mic as the microphone in the receiving app.");
+                                self.virtual_mic_output_setting(ui);
+                            }
                         }
                         1 => self.render_hotkey_settings(ui, btn_normal),
                         2 => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Right panel width at startup");
+                                let mut width = self.state.settings.right_panel_width();
+                                if ui.add(egui::DragValue::new(&mut width)
+                                    .clamp_range(RIGHT_PANEL_WIDTH_RANGE)
+                                    .update_while_editing(false)).changed()
+                                {
+                                    self.state.settings.right_panel_width = width;
+                                    self.state.save();
+                                }
+                                ui.label(format!("(Default: {}, Current: {current_right_panel_width})", default_right_panel_width()));
+                            });
+                            ui.separator();
+
                             ui.horizontal(|ui| {
                                 ui.heading("Theme Color Editor");
                                 if ui.add(egui::Button::new("↺ Reset to Defaults").fill(btn_normal)).clicked() {
@@ -2192,7 +2234,7 @@ impl SoundboardApp {
                             }
                         }
                         3 => {
-                            ui.heading("Download Settings (Defaults)");
+                            ui.heading("Download Settings");
 
                             ui.horizontal(|ui| {
                                 ui.label("Folder:");
@@ -2230,7 +2272,7 @@ impl SoundboardApp {
                 self.refresh_devices();
             }
             if want_refresh_mic_status {
-                self.refresh_mic_channel_status();
+                self.sync_mic_channel();
             }
         }
         if (!self.show_settings || self.active_settings_tab != 1)

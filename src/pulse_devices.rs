@@ -187,7 +187,7 @@ fn find_module(
     mainloop: &mut Mainloop,
     context: &RefCell<Context>,
     module_name: &str,
-    arg_substring: &str,
+    argument_match: &str,
 ) -> Option<u32> {
     let found: Rc<RefCell<Option<u32>>> = Rc::new(RefCell::new(None));
     let done: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
@@ -195,13 +195,13 @@ fn find_module(
     let found_cb = found.clone();
     let done_cb = done.clone();
     let module_name = module_name.to_string();
-    let arg_substring = arg_substring.to_string();
+    let argument_match = argument_match.to_string();
 
     let op = context.borrow().introspect().get_module_info_list(move |res| {
         if let pulse::callbacks::ListResult::Item(info) = res {
             let name = info.name.as_ref().map(|c| c.to_string()).unwrap_or_default();
             let argument = info.argument.as_ref().map(|c| c.to_string()).unwrap_or_default();
-            if name == module_name && argument.contains(&arg_substring) {
+            if name == module_name && argument.split_whitespace().any(|arg| arg == argument_match) {
                 *found_cb.borrow_mut() = Some(info.index);
             }
         } else if matches!(res, pulse::callbacks::ListResult::End) {
@@ -242,12 +242,15 @@ fn load_module_blocking(
     ok.take()
 }
 
-fn unload_module_blocking(mainloop: &mut Mainloop, context: &RefCell<Context>, index: u32) {
+fn unload_module_blocking(mainloop: &mut Mainloop, context: &RefCell<Context>, index: u32) -> bool {
     let done: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let ok: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let done_cb = done.clone();
+    let ok_cb = ok.clone();
     let op = {
         let mut introspector = context.borrow().introspect();
-        introspector.unload_module(index, move |_success| {
+        introspector.unload_module(index, move |success| {
+            *ok_cb.borrow_mut() = success;
             *done_cb.borrow_mut() = true;
         })
     };
@@ -255,6 +258,7 @@ fn unload_module_blocking(mainloop: &mut Mainloop, context: &RefCell<Context>, i
         mainloop.iterate(true);
     }
     drop(op);
+    ok.take()
 }
 
 pub fn mic_channel_status() -> (bool, bool) {
@@ -262,11 +266,11 @@ pub fn mic_channel_status() -> (bool, bool) {
         return (false, false);
     };
 
-    let sink_exists = find_module(
+    let source_exists = find_module(
         &mut mainloop,
         &context,
-        "module-null-sink",
-        &format!("sink_name={}", MIC_SINK_NAME),
+        "module-remap-source",
+        &format!("source_name={}", MIC_SOURCE_NAME),
     )
     .is_some();
 
@@ -279,10 +283,10 @@ pub fn mic_channel_status() -> (bool, bool) {
     .is_some();
 
     context.borrow_mut().disconnect();
-    (sink_exists, loopback_active)
+    (source_exists, loopback_active)
 }
 
-pub fn ensure_mic_channel() -> bool {
+pub fn ensure_mic_channel(expose_source: bool) -> bool {
     let Some((mut mainloop, context)) = connect_blocking("NisoundSetup") else {
         return false;
     };
@@ -295,18 +299,24 @@ pub fn ensure_mic_channel() -> bool {
         .is_some()
         || load_module_blocking(&mut mainloop, &context, "module-null-sink", &sink_arg);
 
-    let source_arg = format!(
-        "source_name={} master={}.monitor source_properties=device.description=Nisound_Mic",
-        MIC_SOURCE_NAME, MIC_SINK_NAME
-    );
-    let source_ok = find_module(
+    let source = find_module(
         &mut mainloop,
         &context,
         "module-remap-source",
         &format!("source_name={}", MIC_SOURCE_NAME),
-    )
-    .is_some()
-        || load_module_blocking(&mut mainloop, &context, "module-remap-source", &source_arg);
+    );
+    let source_ok = match (expose_source, source) {
+        (true, None) if sink_ok => {
+            let source_arg = format!(
+                "source_name={} master={}.monitor source_properties=device.description=Nisound_Mic",
+                MIC_SOURCE_NAME, MIC_SINK_NAME
+            );
+            load_module_blocking(&mut mainloop, &context, "module-remap-source", &source_arg)
+        }
+        (true, None) => false,
+        (false, Some(index)) => unload_module_blocking(&mut mainloop, &context, index),
+        _ => true,
+    };
 
     context.borrow_mut().disconnect();
     sink_ok && source_ok
@@ -357,16 +367,19 @@ pub fn set_mic_loopback(enabled: bool, source_name: &str) -> bool {
         &format!("sink={}", MIC_SINK_NAME),
     );
 
-    let mut ok = true;
-
     if let Some(idx) = existing {
-        unload_module_blocking(&mut mainloop, &context, idx);
+        if !unload_module_blocking(&mut mainloop, &context, idx) {
+            context.borrow_mut().disconnect();
+            return false;
+        }
     }
 
-    if enabled && !source_name.is_empty() && source_name != "Default" {
+    let ok = if enabled && !source_name.is_empty() && source_name != "Default" {
         let arg = format!("source={} sink={}", source_name, MIC_SINK_NAME);
-        ok = load_module_blocking(&mut mainloop, &context, "module-loopback", &arg);
-    }
+        load_module_blocking(&mut mainloop, &context, "module-loopback", &arg)
+    } else {
+        true
+    };
 
     context.borrow_mut().disconnect();
     ok

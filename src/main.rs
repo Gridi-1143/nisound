@@ -21,10 +21,12 @@ fn main() -> eframe::Result<()> {
 
     let modifiers: Arc<Mutex<(bool, bool, bool)>> = Arc::new(Mutex::new((false, false, false)));
 
+    let panel_growth = f32::from(state.settings.right_panel_width())
+        - f32::from(config::DEFAULT_RIGHT_PANEL_WIDTH);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nisound")
-            .with_inner_size([800.0, 500.0]),
+            .with_inner_size([800.0 + panel_growth.max(0.0), 500.0]),
         ..Default::default()
     };
 

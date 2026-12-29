@@ -68,37 +68,36 @@ pub fn list_active_targets() -> Vec<PwTargetNode> {
         .collect()
 }
 
-pub fn link_stream_to_targets(targets: &[PwTargetNode]) {
+fn mic_monitor_ports() -> Vec<u32> {
     let output = match Command::new("pw-link").args(["-o", "-I"]).output() {
-        Ok(out) => out,
-        Err(_) => return,
+        Ok(out) if out.status.success() => out,
+        _ => return Vec::new(),
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut mic_out_ports: Vec<u32> = Vec::new();
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        let mut parts = line.split_whitespace();
-        let id_str = parts.next().unwrap_or_default();
-        let full_name = parts.collect::<Vec<&str>>().join(" ");
-
-        if let Ok(id) = id_str.parse::<u32>() {
-            if full_name.starts_with("nisound_mic_sink:monitor") 
-                || full_name.starts_with("Nisound_Mic:capture") 
-            {
-                mic_out_ports.push(id);
-            }
+    let prefix = format!("{}:monitor", crate::pulse_devices::MIC_SINK_NAME);
+    stdout.lines().filter_map(|line| {
+        let (id, name) = line.trim().split_once(char::is_whitespace)?;
+        if name.trim_start().starts_with(&prefix) {
+            id.parse().ok()
+        } else {
+            None
         }
-    }
+    }).collect()
+}
 
-    if mic_out_ports.is_empty() {
+pub fn link_stream_to_targets(targets: &[PwTargetNode]) {
+    if targets.is_empty() {
         return;
     }
+    let ports = mic_monitor_ports();
+    let Some(first) = ports.first() else {
+        return;
+    };
 
     for target in targets {
         for (idx, target_port) in target.ports.iter().enumerate() {
-            let src_id = mic_out_ports.get(idx).unwrap_or(&mic_out_ports[0]);
+            let src_id = ports.get(idx).unwrap_or(first);
             let _ = Command::new("pw-link")
                 .arg(src_id.to_string())
                 .arg(target_port.id.to_string())
@@ -110,29 +109,7 @@ pub fn link_stream_to_targets(targets: &[PwTargetNode]) {
 pub fn unlink_target(target_display_name: &str) {
     let targets = list_active_targets();
     if let Some(target) = targets.iter().find(|t| t.display_name == target_display_name) {
-        let output = match Command::new("pw-link").args(["-o", "-I"]).output() {
-            Ok(out) => out,
-            Err(_) => return,
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut mic_out_ports: Vec<u32> = Vec::new();
-
-        for line in stdout.lines() {
-            let line = line.trim();
-            let mut parts = line.split_whitespace();
-            let id_str = parts.next().unwrap_or_default();
-            let full_name = parts.collect::<Vec<&str>>().join(" ");
-
-            if let Ok(id) = id_str.parse::<u32>() {
-                if full_name.starts_with("nisound_mic_sink:monitor") 
-                    || full_name.starts_with("Nisound_Mic:capture") 
-                    || full_name.starts_with("input.nisound_mic_source")
-                {
-                    mic_out_ports.push(id);
-                }
-            }
-        }
+        let mic_out_ports = mic_monitor_ports();
 
         for target_port in &target.ports {
             for src_id in &mic_out_ports {
