@@ -88,6 +88,12 @@ pub struct AppSettings {
     pub direct_targets: Vec<String>,
 
     pub stop_all_hotkey: Option<String>,
+    #[serde(default)]
+    pub clear_queue_hotkey: Option<String>,
+    #[serde(default)]
+    pub stop_playing_hotkey: Option<String>,
+    #[serde(default)]
+    pub overlap_hotkey: Option<String>,
 
     pub colors: HashMap<String, [u8; 3]>,
 
@@ -161,6 +167,9 @@ impl AppState {
                 routing_mode: RoutingMode::DirectTarget,
                 direct_targets: Vec::new(),
                 stop_all_hotkey: None,
+                clear_queue_hotkey: None,
+                stop_playing_hotkey: None,
+                overlap_hotkey: None,
                 colors: Self::default_colors(),
                 download: DownloadSettings::default(),
             },
@@ -225,6 +234,20 @@ impl AppState {
             sound.exists = sound.path.exists();
         }
     }
+
+    pub fn move_folder(&mut self, id: Uuid, insertion: usize) -> bool {
+        let Some(from) = self.folders.iter().position(|folder| folder.id == id) else {
+            return false;
+        };
+        let insertion = insertion.min(self.folders.len());
+        let to = insertion - usize::from(from < insertion);
+        if from == to {
+            return false;
+        }
+        let folder = self.folders.remove(from);
+        self.folders.insert(to, folder);
+        true
+    }
 }
 
 pub fn rgb_to_hex(rgb: [u8; 3]) -> String {
@@ -240,6 +263,31 @@ pub fn hex_to_rgb(hex: &str) -> Option<[u8; 3]> {
     let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
     let b = u8::from_str_radix(&clean[3..6], 16).ok()?;
     Some([r, g, b])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_settings_keep_stop_all_and_default_new_hotkeys_to_unassigned() {
+        let mut settings = AppState::new_empty().settings;
+        settings.stop_all_hotkey = Some("Ctrl+F8".to_owned());
+        let old_config = toml::to_string(&settings).unwrap();
+        let mut restored: AppSettings = toml::from_str(&old_config).unwrap();
+        assert_eq!(restored.stop_all_hotkey.as_deref(), Some("Ctrl+F8"));
+        assert_eq!(restored.clear_queue_hotkey, None);
+        assert_eq!(restored.stop_playing_hotkey, None);
+        assert_eq!(restored.overlap_hotkey, None);
+
+        restored.clear_queue_hotkey = Some("F9".to_owned());
+        restored.stop_playing_hotkey = Some("F10".to_owned());
+        restored.overlap_hotkey = Some("F11".to_owned());
+        let saved: AppSettings = toml::from_str(&toml::to_string(&restored).unwrap()).unwrap();
+        assert_eq!(saved.clear_queue_hotkey, restored.clear_queue_hotkey);
+        assert_eq!(saved.stop_playing_hotkey, restored.stop_playing_hotkey);
+        assert_eq!(saved.overlap_hotkey, restored.overlap_hotkey);
+    }
 }
 
 pub fn compute_duration_fast(path: &Path) -> Option<u64> {

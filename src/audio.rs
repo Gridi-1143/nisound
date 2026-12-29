@@ -201,9 +201,17 @@ impl AudioEngine {
     }
 
     pub fn stop_all(&self) {
+        self.stop_playing();
+        self.clear_queue();
+    }
+
+    pub fn stop_playing(&self) {
         if let Ok(mut active) = self.active_sounds.lock() {
             active.clear();
         }
+    }
+
+    pub fn clear_queue(&self) {
         if let Ok(mut queue) = self.pending_queue.lock() {
             queue.clear();
         }

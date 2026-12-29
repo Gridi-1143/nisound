@@ -1,5 +1,5 @@
 use crate::audio::{AudioEngine, QueueItem};
-use crate::config::{hex_to_rgb, rgb_to_hex, AppState, Folder, SoundEntry};
+use crate::config::{hex_to_rgb, rgb_to_hex, AppSettings, AppState, Folder, SoundEntry};
 use crate::pulse_devices::{self, AudioDevice, DeviceKind};
 use egui::{epaint::Shadow, Color32, Context, Stroke, Ui, Visuals};
 use std::collections::{BTreeMap, HashSet};
@@ -224,12 +224,166 @@ enum PendingAction {
 #[derive(Clone, Debug, PartialEq)]
 enum KeybindTarget {
     Sound(Uuid),
+    Program(ProgramHotkey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramHotkey {
     StopAll,
+    ClearQueue,
+    StopPlaying,
+    Overlap,
+}
+
+impl ProgramHotkey {
+    const ALL: [Self; 4] = [Self::StopAll, Self::ClearQueue, Self::StopPlaying, Self::Overlap];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::StopAll => "Stop all",
+            Self::ClearQueue => "Clear queue",
+            Self::StopPlaying => "Stop playing",
+            Self::Overlap => "Toggle overlap",
+        }
+    }
+
+    fn binding(self, settings: &AppSettings) -> &Option<String> {
+        match self {
+            Self::StopAll => &settings.stop_all_hotkey,
+            Self::ClearQueue => &settings.clear_queue_hotkey,
+            Self::StopPlaying => &settings.stop_playing_hotkey,
+            Self::Overlap => &settings.overlap_hotkey,
+        }
+    }
+
+    fn set_binding(self, settings: &mut AppSettings, binding: Option<String>) {
+        match self {
+            Self::StopAll => settings.stop_all_hotkey = binding,
+            Self::ClearQueue => settings.clear_queue_hotkey = binding,
+            Self::StopPlaying => settings.stop_playing_hotkey = binding,
+            Self::Overlap => settings.overlap_hotkey = binding,
+        }
+    }
+}
+
+struct FolderDrag(Uuid);
+
+fn folder_label(ui: &mut Ui, id: Uuid, name: &str, selected: bool) -> egui::Response {
+    let response = ui.push_id(id, |ui| {
+        ui.selectable_label(selected, format!("📁 {name}"))
+            .interact(egui::Sense::drag())
+    }).inner;
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        response.dnd_set_drag_payload(FolderDrag(id));
+    }
+    response
+}
+
+fn folder_drop(ui: &Ui, rows: &[egui::Rect]) -> Option<(Uuid, usize)> {
+    let ctx = ui.ctx();
+    let folder = egui::DragAndDrop::payload::<FolderDrag>(ctx)?;
+    if ui.input(|input| input.pointer.primary_down()) {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    let gap = ui.spacing().item_spacing.y * 0.5;
+    let bounds = egui::Rect::from_min_max(
+        egui::pos2(ui.max_rect().left(), rows.first()?.top() - gap),
+        egui::pos2(ui.max_rect().right(), rows.last()?.bottom() + gap),
+    );
+    if !ui.rect_contains_pointer(bounds) {
+        return None;
+    }
+    let pointer = ui.input(|input| input.pointer.interact_pos())?;
+    let insertion = rows.partition_point(|row| row.center().y < pointer.y);
+    let y = rows.get(insertion).map_or(bounds.bottom(), |row| row.top() - gap);
+    ui.painter().hline(bounds.x_range(), y, Stroke::new(2.0, ui.visuals().text_color()));
+    if !ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
+        return None;
+    }
+
+    egui::DragAndDrop::clear_payload(ctx);
+    Some((folder.0, insertion))
+}
+
+#[cfg(test)]
+mod folder_drag_tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_folder_preserves_the_active_folder_and_membership() {
+        let ctx = Context::default();
+        let mut state = AppState::new_empty();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let sound_id = Uuid::new_v4();
+        state.folders = ids.into_iter().enumerate().map(|(index, id)| Folder {
+            id,
+            name: format!("Folder {}", index + 1),
+            sound_ids: if index == 0 { vec![sound_id] } else { Vec::new() },
+        }).collect();
+        state.active_folder = Some(ids[1]);
+
+        let frame = |state: &mut AppState, events| {
+            let mut rows = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, egui::vec2(320.0, 220.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for folder in &state.folders {
+                                let response = folder_label(ui, folder.id, &folder.name, state.active_folder == Some(folder.id));
+                                rows.push(response.rect);
+                                if response.clicked() {
+                                    state.active_folder = Some(folder.id);
+                                }
+                            }
+                            if let Some((id, insertion)) = folder_drop(ui, &rows) {
+                                state.move_folder(id, insertion);
+                            }
+                        });
+                    });
+                },
+            );
+            (rows, output.platform_output.cursor_icon)
+        };
+        let drag = |state: &mut AppState, from, to| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (_, hovered) = frame(state, vec![egui::Event::PointerMoved(from)]);
+            assert_eq!(hovered, egui::CursorIcon::Default);
+            frame(state, vec![button(from, true)]);
+            let (_, dragged) = frame(state, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(dragged, egui::CursorIcon::Grabbing);
+            let (_, released) = frame(state, vec![button(to, false)]);
+            assert_eq!(released, egui::CursorIcon::Default);
+        };
+
+        let (rows, _) = frame(&mut state, vec![]);
+        drag(&mut state, rows[0].center(), rows[2].center_bottom() - egui::vec2(0.0, 2.0));
+        assert_eq!(state.folders.iter().map(|folder| folder.id).collect::<Vec<_>>(), [ids[1], ids[2], ids[0]]);
+        assert_eq!(state.folders[2].sound_ids, vec![sound_id]);
+        assert_eq!(state.active_folder, Some(ids[1]));
+
+        let (rows, _) = frame(&mut state, vec![]);
+        drag(&mut state, rows[2].center(), rows[0].center_top() + egui::vec2(0.0, 2.0));
+        assert_eq!(state.folders.iter().map(|folder| folder.id).collect::<Vec<_>>(), ids);
+        assert_eq!(state.active_folder, Some(ids[1]));
+    }
 }
 
 #[derive(Clone, Debug)]
 struct KeybindCapture {
     target: KeybindTarget,
+    in_settings: bool,
     ctrl: bool,
     shift: bool,
     alt: bool,
@@ -707,6 +861,7 @@ impl SoundboardApp {
     }
 
     fn clear_missing_sounds_in_scope(&mut self, folder_id: Option<Uuid>) {
+        self.refresh_file_statuses(folder_id);
         let missing_ids: Vec<Uuid> = match folder_id {
             None => self
                 .state
@@ -742,6 +897,21 @@ impl SoundboardApp {
         }
     }
 
+    fn refresh_file_statuses(&mut self, folder_id: Option<Uuid>) {
+        match folder_id {
+            None => self.state.validate_and_index(),
+            Some(id) => {
+                if let Some(folder) = self.state.folders.iter().find(|folder| folder.id == id) {
+                    for sound_id in &folder.sound_ids {
+                        if let Some(sound) = self.state.sounds.get_mut(sound_id) {
+                            sound.exists = sound.path.exists();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn get_missing_sounds_count(&self, folder_id: Option<Uuid>) -> usize {
         match folder_id {
             None => self.state.sounds.values().filter(|s| !s.exists).count(),
@@ -765,6 +935,114 @@ impl SoundboardApp {
             (self.state.settings.global_volume_playback, self.state.settings.global_volume_out)
         } else {
             (sound.volume_playback, sound.volume_out)
+        }
+    }
+
+    fn clear_queue(&mut self) {
+        self.audio.clear_queue();
+        self.selected_queue_id = None;
+        self.dragged_queue_index = None;
+    }
+
+    fn toggle_overlap(&mut self) {
+        self.state.settings.allow_overlap = !self.state.settings.allow_overlap;
+        self.state.save();
+    }
+
+    fn set_hotkey(&mut self, target: KeybindTarget, binding: Option<String>) {
+        match target {
+            KeybindTarget::Sound(id) => {
+                let Some(sound) = self.state.sounds.get_mut(&id) else {
+                    return;
+                };
+                sound.hotkey = binding;
+            }
+            KeybindTarget::Program(action) => action.set_binding(&mut self.state.settings, binding),
+        }
+        self.state.save();
+    }
+
+    fn hotkey_button(&mut self, ui: &mut Ui, target: KeybindTarget, fill: Color32, in_settings: bool) {
+        let modifiers = ui.input(|input| input.modifiers);
+        if self.keybind_capture.as_ref().is_some_and(|capture| capture.target == target) {
+            let mut preview = String::new();
+            if modifiers.command || modifiers.ctrl { preview.push_str("Ctrl+"); }
+            if modifiers.alt { preview.push_str("Alt+"); }
+            if modifiers.shift { preview.push_str("Shift+"); }
+            preview.push_str("…");
+            ui.label(egui::RichText::new(preview).strong());
+            return;
+        }
+
+        let binding = match target {
+            KeybindTarget::Sound(id) => self.state.sounds.get(&id).and_then(|sound| sound.hotkey.as_deref()),
+            KeybindTarget::Program(action) => action.binding(&self.state.settings).as_deref(),
+        };
+        let text = match binding {
+            Some(binding) => format!("⌨ {binding}"),
+            None => "➕ Key".to_owned(),
+        };
+        let response = ui.add(egui::Button::new(text).fill(fill));
+        if response.clicked() {
+            self.keybind_capture = Some(KeybindCapture {
+                target,
+                in_settings,
+                ctrl: modifiers.command || modifiers.ctrl,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+            });
+        } else if response.secondary_clicked() {
+            self.set_hotkey(target, None);
+        }
+        response.on_hover_text("LMB to assign hotkey, RMB to remove");
+    }
+
+    fn render_hotkey_settings(&mut self, ui: &mut Ui, fill: Color32) {
+        ui.heading("Program hotkeys");
+        egui::Grid::new("program_hotkeys").show(ui, |ui| {
+            for action in ProgramHotkey::ALL {
+                ui.label(action.label());
+                self.hotkey_button(ui, KeybindTarget::Program(action), fill, true);
+                ui.end_row();
+            }
+            ui.label("Select visible sounds");
+            ui.label("Ctrl+A");
+            ui.end_row();
+            ui.label("Deselect sounds");
+            ui.label("Ctrl+Shift+A");
+            ui.end_row();
+        });
+
+        ui.separator();
+        ui.heading("Sound hotkeys");
+        let mut bound = self.state.sounds.values()
+            .filter(|sound| sound.hotkey.as_deref().is_some_and(|key| !key.is_empty()))
+            .map(|sound| (sound.name.clone(), sound.id))
+            .collect::<Vec<_>>();
+        bound.sort_unstable();
+        if bound.is_empty() {
+            ui.label("No sound hotkeys assigned");
+            return;
+        }
+        egui::ScrollArea::vertical().id_source("sound_hotkeys_scroll").max_height(350.0).show(ui, |ui| {
+            egui::Grid::new("sound_hotkeys").show(ui, |ui| {
+                for (name, id) in bound {
+                    ui.label(name);
+                    ui.push_id(id, |ui| {
+                        self.hotkey_button(ui, KeybindTarget::Sound(id), fill, true);
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn handle_program_hotkey(&mut self, action: ProgramHotkey) {
+        match action {
+            ProgramHotkey::StopAll => self.audio.stop_all(),
+            ProgramHotkey::ClearQueue => self.clear_queue(),
+            ProgramHotkey::StopPlaying => self.audio.stop_playing(),
+            ProgramHotkey::Overlap => self.toggle_overlap(),
         }
     }
 
@@ -1095,13 +1373,18 @@ impl SoundboardApp {
                         if all_sounds_btn.clicked() {
                             self.state.active_folder = None;
                         }
+                        if all_sounds_btn.secondary_clicked() {
+                            self.refresh_file_statuses(None);
+                        }
                         all_sounds_btn.context_menu(|ui| {
                             let missing_cnt = self.get_missing_sounds_count(None);
-                            if ui.button(format!("Clear missing files ({})", missing_cnt)).clicked() {
-                                action_clear_missing_folder = Some(None);
-                                ui.close_menu();
+                            if missing_cnt > 0 {
+                                if ui.button(format!("Clear missing files ({missing_cnt})")).clicked() {
+                                    action_clear_missing_folder = Some(None);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                             }
-                            ui.separator();
                             if ui.button("Clear all sounds").clicked() {
                                 self.show_clear_all_confirm = true;
                                 ui.close_menu();
@@ -1110,29 +1393,39 @@ impl SoundboardApp {
 
                         ui.separator();
 
-                        let mut target_folder_move = None;
+                        let mut folder_rows = Vec::new();
+                        let mut sounds_drop = None;
 
                         for idx in 0..self.state.folders.len() {
                             let folder_id = self.state.folders[idx].id;
                             let folder_name = self.state.folders[idx].name.clone();
                             let is_selected = self.state.active_folder == Some(folder_id);
-                            let response = ui.selectable_label(is_selected, format!("📁 {}", folder_name));
+                            let response = folder_label(ui, folder_id, &folder_name, is_selected);
+                            folder_rows.push(response.rect);
 
                             if response.clicked() {
                                 self.state.active_folder = Some(folder_id);
                             }
 
-                            if response.hovered() && ctx.input(|i| i.pointer.any_released()) {
-                                target_folder_move = Some(folder_id);
+                            if ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
+                                if let Some(ids) = response.dnd_hover_payload::<Vec<Uuid>>() {
+                                    sounds_drop = Some((folder_id, ids));
+                                }
+                            }
+
+                            if response.secondary_clicked() {
+                                self.refresh_file_statuses(Some(folder_id));
                             }
 
                             response.context_menu(|ui| {
                                 let missing_cnt = self.get_missing_sounds_count(Some(folder_id));
-                                if ui.button(format!("Clear missing files ({})", missing_cnt)).clicked() {
-                                    action_clear_missing_folder = Some(Some(folder_id));
-                                    ui.close_menu();
+                                if missing_cnt > 0 {
+                                    if ui.button(format!("Clear missing files ({missing_cnt})")).clicked() {
+                                        action_clear_missing_folder = Some(Some(folder_id));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
                                 }
-                                ui.separator();
                                 if ui.button("Delete folder").clicked() {
                                     self.confirm_action =
                                         Some(PendingAction::DeleteFolder(folder_id));
@@ -1141,19 +1434,22 @@ impl SoundboardApp {
                             });
                         }
 
-                        if let Some(folder_id) = target_folder_move {
-                            if !self.selected_sounds.is_empty() {
-                                if let Some(f) =
-                                    self.state.folders.iter_mut().find(|f| f.id == folder_id)
-                                {
-                                    for s_id in &self.selected_sounds {
-                                        if !f.sound_ids.contains(s_id) {
-                                            f.sound_ids.push(*s_id);
-                                        }
+                        if let Some((folder_id, insertion)) = folder_drop(ui, &folder_rows) {
+                            if self.state.move_folder(folder_id, insertion) {
+                                self.state.save();
+                            }
+                        }
+
+                        if let Some((folder_id, sound_ids)) = sounds_drop {
+                            egui::DragAndDrop::clear_payload(ctx);
+                            if let Some(folder) = self.state.folders.iter_mut().find(|folder| folder.id == folder_id) {
+                                for id in sound_ids.iter() {
+                                    if !folder.sound_ids.contains(id) {
+                                        folder.sound_ids.push(*id);
                                     }
-                                    self.state.save();
-                                    self.selected_sounds.clear();
                                 }
+                                self.state.save();
+                                self.selected_sounds.clear();
                             }
                         }
 
@@ -1190,8 +1486,7 @@ impl SoundboardApp {
                             .on_hover_text("ON: sounds can play on top of each other. OFF: starting a sound stops all others.")
                             .clicked()
                         {
-                            self.state.settings.allow_overlap = !self.state.settings.allow_overlap;
-                            self.state.save();
+                            self.toggle_overlap();
                         }
 
                         if !self.state.settings.allow_overlap {
@@ -1213,65 +1508,7 @@ impl SoundboardApp {
                             self.audio.stop_all();
                         }
 
-                        let is_capturing = self.keybind_capture.as_ref()
-                            .map(|k| k.target == KeybindTarget::StopAll)
-                            .unwrap_or(false);
-
-                        if is_capturing {
-                            let capture = self.keybind_capture.as_ref().unwrap();
-                            let mut preview = String::new();
-                            if capture.ctrl  { preview.push_str("Ctrl+"); }
-                            if capture.alt   { preview.push_str("Alt+"); }
-                            if capture.shift { preview.push_str("Shift+"); }
-                            preview.push_str("...");
-
-                            ui.colored_label(Color32::YELLOW, &preview);
-
-                            let events = ctx.input(|i| i.events.clone());
-                            let mods = ctx.input(|i| i.modifiers);
-
-                            if let Some(cap) = self.keybind_capture.as_mut() {
-                                cap.ctrl  = mods.command || mods.ctrl;
-                                cap.alt   = mods.alt;
-                                cap.shift = mods.shift;
-                            }
-
-                            for e in events {
-                                if let egui::Event::Key { key, pressed: true, .. } = e {
-                                    if key == egui::Key::Escape {
-                                        self.keybind_capture = None;
-                                    } else {
-                                        let cap = self.keybind_capture.take().unwrap();
-                                        let mut combo = String::new();
-                                        if cap.ctrl  { combo.push_str("Ctrl+"); }
-                                        if cap.alt   { combo.push_str("Alt+"); }
-                                        if cap.shift { combo.push_str("Shift+"); }
-                                        combo.push_str(&format!("{:?}", key));
-                                        self.state.settings.stop_all_hotkey = Some(combo);
-                                        self.state.save();
-                                    }
-                                }
-                            }
-                        } else {
-                            let btn_text = match &self.state.settings.stop_all_hotkey {
-                                Some(hk) => format!("⌨ {}", hk),
-                                None => "➕ Key".to_string(),
-                            };
-                            let btn_resp = ui.add(egui::Button::new(&btn_text).fill(btn_normal));
-                            if btn_resp.clicked() {
-                                let mods = ctx.input(|i| i.modifiers);
-                                self.keybind_capture = Some(KeybindCapture {
-                                    target: KeybindTarget::StopAll,
-                                    ctrl:  mods.command || mods.ctrl,
-                                    alt:   mods.alt,
-                                    shift: mods.shift,
-                                });
-                            } else if btn_resp.secondary_clicked() {
-                                self.state.settings.stop_all_hotkey = None;
-                                self.state.save();
-                            }
-                            btn_resp.on_hover_text("LMB to assign hotkey, RMB to remove");
-                        }
+                        self.hotkey_button(ui, KeybindTarget::Program(ProgramHotkey::StopAll), btn_normal, false);
                     });
                         
                     ui.separator();
@@ -1325,10 +1562,7 @@ impl SoundboardApp {
                                 ui.label(egui::RichText::new(format!("Queue ({})", queued_snapshot.len())).strong());
                                 
                                 if ui.small_button("Clear").on_hover_text("Clear entire queue").clicked() {
-                                    if let Ok(mut queue) = self.audio.pending_queue.lock() {
-                                        queue.clear();
-                                    }
-                                    self.selected_queue_id = None;
+                                    self.clear_queue();
                                 }
                             });
 
@@ -1848,8 +2082,9 @@ impl SoundboardApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.active_settings_tab, 0, "Audio");
-                        ui.selectable_value(&mut self.active_settings_tab, 1, "Interface");
-                        ui.selectable_value(&mut self.active_settings_tab, 2, "Downloads");
+                        ui.selectable_value(&mut self.active_settings_tab, 1, "Hotkeys");
+                        ui.selectable_value(&mut self.active_settings_tab, 2, "Interface");
+                        ui.selectable_value(&mut self.active_settings_tab, 3, "Downloads");
                     });
                     ui.separator();
 
@@ -1907,7 +2142,8 @@ impl SoundboardApp {
                                 }
                             });
                         }
-                        1 => {
+                        1 => self.render_hotkey_settings(ui, btn_normal),
+                        2 => {
                             ui.horizontal(|ui| {
                                 ui.heading("Theme Color Editor");
                                 if ui.add(egui::Button::new("↺ Reset to Defaults").fill(btn_normal)).clicked() {
@@ -1955,7 +2191,7 @@ impl SoundboardApp {
                                 self.state.save();
                             }
                         }
-                        2 => {
+                        3 => {
                             ui.heading("Download Settings (Defaults)");
 
                             ui.horizontal(|ui| {
@@ -1990,13 +2226,17 @@ impl SoundboardApp {
                 });
 
             self.show_settings = open;
-
             if want_refresh_devices {
                 self.refresh_devices();
             }
             if want_refresh_mic_status {
                 self.refresh_mic_channel_status();
             }
+        }
+        if (!self.show_settings || self.active_settings_tab != 1)
+            && self.keybind_capture.as_ref().is_some_and(|capture| capture.in_settings)
+        {
+            self.keybind_capture = None;
         }
 
         self.render_import_prompt(ctx);
@@ -2386,6 +2626,7 @@ impl SoundboardApp {
                                                 let mods = ctx.input(|i| i.modifiers);
                                                 self.keybind_capture = Some(KeybindCapture {
                                                     target: KeybindTarget::Sound(sound.id),
+                                                    in_settings: false,
                                                     ctrl:  mods.command || mods.ctrl,
                                                     alt:   mods.alt,
                                                     shift: mods.shift,
@@ -2729,6 +2970,9 @@ impl SoundboardApp {
                         egui::Sense::click_and_drag(),
                     );
 
+                    if is_selected && bg_resp.drag_started_by(egui::PointerButton::Primary) {
+                        bg_resp.dnd_set_drag_payload(self.selected_sounds.iter().copied().collect::<Vec<_>>());
+                    }
                     if bg_resp.dragged() && is_selected {
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
@@ -2906,6 +3150,7 @@ impl SoundboardApp {
                                                             self.keybind_capture =
                                                                 Some(KeybindCapture {
                                                                     target: KeybindTarget::Sound(sound.id),
+                                                                    in_settings: false,
                                                                     ctrl: mods.command
                                                                         || mods.ctrl,
                                                                     alt: mods.alt,
@@ -3129,32 +3374,19 @@ impl eframe::App for SoundboardApp {
         }
 
         for key_str in incoming {
-            if let Some(cap) = self.keybind_capture.clone() {
+            if let Some(cap) = self.keybind_capture.take() {
                 let key_only = key_str.rsplit('+').next().unwrap_or("");
-                if key_only == "Escape" {
-                    self.keybind_capture = None;
-                } else {
-                    match cap.target {
-                        KeybindTarget::Sound(id) => {
-                            if let Some(s) = self.state.sounds.get_mut(&id) {
-                                s.hotkey = Some(key_str.clone());
-                            }
-                        }
-                        KeybindTarget::StopAll => {
-                            self.state.settings.stop_all_hotkey = Some(key_str.clone());
-                        }
-                    }
-                    self.state.save();
-                    self.keybind_capture = None;
+                if key_only != "Escape" {
+                    self.set_hotkey(cap.target, Some(key_str));
                 }
-                continue;
+                break;
             }
 
-            if let Some(hk) = &self.state.settings.stop_all_hotkey {
-                if hk == &key_str {
-                    self.audio.stop_all();
-                    continue;
-                }
+            if let Some(action) = ProgramHotkey::ALL.into_iter().find(|action| {
+                action.binding(&self.state.settings).as_deref() == Some(key_str.as_str())
+            }) {
+                self.handle_program_hotkey(action);
+                continue;
             }
 
             let sound_to_play = self
