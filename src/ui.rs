@@ -50,9 +50,9 @@ fn playback_timeline(
     duration: Option<f64>,
     can_seek: bool,
 ) -> Option<f64> {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         let Some(duration) = duration else {
-            ui.label(playback_time_label(progress, None));
+            ui.add(egui::Label::new(playback_time_label(progress, None)).wrap(false));
             ui.add(egui::ProgressBar::new(0.0));
             return None;
         };
@@ -74,7 +74,7 @@ fn playback_timeline(
                 ui.data_mut(|data| data.remove::<PlaybackSeekPreview>(preview_id));
             }
             ui.add(egui::ProgressBar::new((current / duration) as f32).desired_width(width));
-            ui.label(playback_time_label(current, Some(duration)));
+            ui.add(egui::Label::new(playback_time_label(current, Some(duration))).wrap(false));
             return None;
         }
 
@@ -90,7 +90,7 @@ fn playback_timeline(
             let response = ui.interact(slider.rect, slider.id, egui::Sense::click_and_drag());
             (response, slider.changed())
         }).inner;
-        ui.label(playback_time_label(position, Some(duration)));
+        ui.add(egui::Label::new(playback_time_label(position, Some(duration))).wrap(false));
 
         let primary = egui::PointerButton::Primary;
         if response.is_pointer_button_down_on() && ui.input(|input| input.pointer.button_down(primary)) {
@@ -121,6 +121,39 @@ fn playback_timeline(
 mod playback_timeline_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn time_and_progress_bar_stay_on_the_same_row_on_a_narrow_panel() {
+        for can_seek in [false, true] {
+            let ctx = Context::default();
+            let mut visuals = Visuals::dark();
+            let bar_color = Color32::from_rgb(234, 165, 43);
+            visuals.selection.bg_fill = bar_color;
+            ctx.set_visuals(visuals);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(116.0, 100.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        playback_timeline(ui, Uuid::nil(), 12.0, Some(75.0), can_seek);
+                    });
+                },
+            );
+            let time = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "00:12 / 01:15" => Some(text),
+                _ => None,
+            }).expect("playback time should be visible");
+            assert_eq!(time.galley.rows.len(), 1);
+            let bar = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == bar_color => Some(rect),
+                _ => None,
+            }).expect("playback bar should be visible");
+            assert!(bar.rect.right() <= time.pos.x);
+            assert!((bar.rect.center().y - (time.pos.y + time.galley.size().y / 2.0)).abs() < 2.0);
+        }
+    }
 
     #[test]
     fn click_and_drag_each_commit_one_seek_on_release() {
@@ -1170,13 +1203,6 @@ impl SoundboardApp {
                 }
 
                 ui.separator();
-
-                if ui.add(egui::Button::new("🔄").fill(btn_normal)).on_hover_text("Refresh device list").clicked() {
-                    self.refresh_devices();
-                    self.refresh_mic_channel_status();
-                }
-
-                ui.separator();
                 ui.label("Mode:");
                 
                 let mut mode_changed = false;
@@ -1359,6 +1385,13 @@ impl SoundboardApp {
             .default_width(f32::from(self.state.settings.right_panel_width()))
             .width_range(min_content_width..=f32::from(*RIGHT_PANEL_WIDTH_RANGE.end()))
             .show(ctx, |ui| {
+                let bounds = ui.available_rect_before_wrap();
+                ui.set_min_width(bounds.width());
+                // Clip rows that don't fit without letting them widen the panel.
+                let mut content = ui.child_ui(bounds, *ui.layout());
+                content.set_clip_rect(bounds.intersect(ui.clip_rect()));
+                content.style_mut().wrap = Some(false);
+                let ui = &mut content;
                 let active_snapshot = {
                     if let Ok(active) = self.audio.active_sounds.lock() {
                         active.iter().map(|s| {
@@ -1495,7 +1528,7 @@ impl SoundboardApp {
                 egui::ScrollArea::vertical().id_source("playback_scroll").show(ui, |ui| {
                     ui.add_space(2.0);
                     
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         let overlap_text = if self.state.settings.allow_overlap {
                             "🎵 Overlap: ON"
                         } else {
@@ -1520,7 +1553,7 @@ impl SoundboardApp {
                     
                     ui.separator();
 
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.heading("Playback");
                         
                         if ui.add(egui::Button::new("⏹ Stop").fill(btn_normal)).clicked() {
@@ -1543,7 +1576,7 @@ impl SoundboardApp {
                         for (play_id, name, is_paused, is_looping, progress_secs, duration, can_seek, starting) in &active_snapshot {
                             ui.group(|ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
+                                ui.horizontal(|ui| {
                                     if ui.add_sized([22.0, 22.0], egui::Button::new("X").fill(btn_normal)).clicked() {
                                         to_stop = Some(*play_id);
                                     }
@@ -1577,7 +1610,7 @@ impl SoundboardApp {
 
                         if !queued_snapshot.is_empty() {
                             ui.separator();
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(format!("Queue ({})", queued_snapshot.len())).strong());
                                 
                                 if ui.small_button("Clear").on_hover_text("Clear entire queue").clicked() {
@@ -2270,6 +2303,7 @@ impl SoundboardApp {
             self.show_settings = open;
             if want_refresh_devices {
                 self.refresh_devices();
+                self.refresh_mic_channel_status();
             }
             if want_refresh_mic_status {
                 self.sync_mic_channel();
